@@ -537,6 +537,89 @@ int main() {
               std::to_string(writes.load()) + " writes)");
   }
 
+  std::printf("per-profile backup and restore (split-screen Player 2)\n");
+  {
+    const char* p2 = "E0000A02D0000001";
+    const fs::path u = base / "profiles" / "user";
+    const fs::path bk = base / "profiles" / "Backups";
+    auto P2File = [&](const std::string& v) {
+      Write(u / p2 / "454109AB" / "00000001" / "PROFILE_OPTIONS" / "PROFILE_OPTIONS", "p2-options-" + v);
+      Write(u / p2 / "454109AB" / "Headers" / "00000001" / "PROFILE_OPTIONS.header", "p2-hdr-" + v);
+    };
+    MakeUser(u, 1);
+    P2File("1");
+    Check(ListProfiles(u).size() == 2, "two profiles are listed");
+    const auto p2_scope = ScopeFiles(u, p2);
+    bool only_p2 = p2_scope.size() == 2;
+    for (const auto& s : p2_scope)
+      only_p2 = only_p2 && s.rfind(p2, 0) == 0;
+    Check(only_p2, "Player 2's scope holds only its 2 files (no achievements, no Player 1 file)");
+    Check(ScopeFiles(u, kXuid).size() == 6, "Player 1's scope holds its 5 files and the achievements file");
+    const Result all = CreateBackup(Ctx(u, bk), "manual", "test");
+    const Result only2 = CreateBackup(Ctx(u, bk), "manual", "test", p2);
+    Check(all.ok && only2.ok, "every-profile and Player-2-only backups are created");
+    const auto backups_now = ListBackups(bk);
+    bool p2_manifest = false;
+    for (const auto& b : backups_now)
+      if (b.id == only2.id)
+        p2_manifest = b.profiles.size() == 1 && b.profiles[0] == p2 && b.file_count == 2;
+    Check(p2_manifest, "the Player-2-only backup lists only Player 2's profile");
+
+    // Both players progress after the backups.
+    MakeUser(u, 2);
+    P2File("2");
+    Result r2 = RestoreBackup(Ctx(u, bk), all.id, p2);
+    Check(r2.ok && Slurp(u / p2 / "454109AB" / "00000001" / "PROFILE_OPTIONS" / "PROFILE_OPTIONS") == "p2-options-1",
+          "restoring Player 2 from an every-profile backup puts back Player 2's old progress");
+    Check(Slurp(u / kXuid / "454109AB" / "00000001" / "PROFILE_OPTIONS" / "PROFILE_OPTIONS") == "options-v2" &&
+              Slurp(u / "achievements" / "454109AB.toml").find("= 2") != std::string::npos,
+          "... and leaves Player 1's progress and the achievements untouched");
+    Check(!RestoreBackup(Ctx(u, bk), only2.id, kXuid).ok &&
+              Slurp(u / kXuid / "454109AB" / "00000001" / "PROFILE_OPTIONS" / "PROFILE_OPTIONS") == "options-v2",
+          "restoring Player 1 from a Player-2-only backup is refused and changes nothing");
+    P2File("3");
+    Result r1 = RestoreBackup(Ctx(u, bk), all.id, kXuid);
+    Check(r1.ok && Slurp(u / kXuid / "454109AB" / "00000001" / "PROFILE_OPTIONS" / "PROFILE_OPTIONS") == "options-v1" &&
+              Slurp(u / "achievements" / "454109AB.toml").find("= 1") != std::string::npos &&
+              Slurp(u / p2 / "454109AB" / "00000001" / "PROFILE_OPTIONS" / "PROFILE_OPTIONS") == "p2-options-3",
+          "restoring Player 1 puts back Player 1 and the achievements, Player 2 keeps its newer progress");
+    Check(!RestoreBackup(Ctx(u, bk), all.id, "..\\x").ok && !RestoreBackup(Ctx(u, bk), all.id, "0000000000000000").ok,
+          "a malformed or common-content profile id is refused");
+    // Queued (launch-time) restore keeps the profile.
+    Check(QueueRestore(Ctx(u, bk), only2.id, p2).ok, "a Player-2 restore is queued");
+    const auto pend = ListPending(u);
+    Check(pend.size() == 1 && pend[0].profile == p2, "the queued item records the profile");
+    const auto lines = RunLaunchTasks(Ctx(u, bk));
+    Check(Slurp(u / p2 / "454109AB" / "00000001" / "PROFILE_OPTIONS" / "PROFILE_OPTIONS") == "p2-options-1" &&
+              Slurp(u / kXuid / "454109AB" / "00000001" / "PROFILE_OPTIONS" / "PROFILE_OPTIONS") == "options-v1" &&
+              ListPending(u).empty(),
+          "the launch-time restore replaced only Player 2");
+    // A queued item written before profiles existed (no profile line) still means every profile.
+    Check(QueueRestore(Ctx(u, bk), all.id).ok && ListPending(u)[0].profile.empty(), "an old-style queued restore has no profile");
+    RunLaunchTasks(Ctx(u, bk));
+    Check(Slurp(u / p2 / "454109AB" / "00000001" / "PROFILE_OPTIONS" / "PROFILE_OPTIONS") == "p2-options-1" &&
+              Slurp(u / kXuid / "454109AB" / "00000001" / "PROFILE_OPTIONS" / "PROFILE_OPTIONS") == "options-v1",
+          "an every-profile restore restores both profiles as before");
+
+    // Profile registry.
+    const fs::path ru = base / "registry" / "user";
+    auto lp = ListLocalProfiles(ru);
+    Check(lp.size() == 1 && lp[0].xuid == kXuid && lp[0].name == "User", "with no profiles.toml only Player 1 is listed");
+    LocalProfile a, b;
+    Check(CreateLocalProfile(ru, "Alpha", &a).ok && CreateLocalProfile(ru, "Bravo 2", &b).ok, "two profiles are created");
+    Check(a.xuid.size() == 16 && a.xuid.rfind("E0000A02D", 0) == 0 && a.xuid != b.xuid && a.xuid != kXuid,
+          "new profiles get distinct offline xuids (" + a.xuid + ", " + b.xuid + ")");
+    lp = ListLocalProfiles(ru);
+    Check(lp.size() == 3 && lp[0].xuid == kXuid && lp[1].xuid == a.xuid && lp[1].name == "Alpha" && lp[2].name == "Bravo 2",
+          "the list keeps Player 1 first and the profiles in creation order across reloads");
+    Check(!CreateLocalProfile(ru, "alpha", nullptr).ok && !CreateLocalProfile(ru, "User", nullptr).ok,
+          "names must be unique (case-insensitive), including Player 1's");
+    Check(!CreateLocalProfile(ru, "", nullptr).ok && !CreateLocalProfile(ru, "Sixteen chars xx", nullptr).ok &&
+              !CreateLocalProfile(ru, "bad\"q", nullptr).ok,
+          "empty, too long and quoted names are refused");
+    Check(ListLocalProfiles(ru).size() == 3, "refused names add nothing");
+  }
+
   std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
   fs::remove_all(base, ec);
   return g_failed ? 1 : 0;

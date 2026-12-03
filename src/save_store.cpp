@@ -503,7 +503,7 @@ std::string UniqueId(const fs::path& backups_root) {
 // ---- backup creation ----------------------------------------------------------------------
 
 Result CreateFrom(const Context& ctx, const fs::path& source_root, const std::string& kind,
-                  const std::string& note) {
+                  const std::string& note, const std::string& profile = "") {
   Result r;
   if (ctx.backups_root.empty()) {
     r.message = "The Saved Games folder could not be found, so there is nowhere to store backups.";
@@ -514,9 +514,10 @@ Result CreateFrom(const Context& ctx, const fs::path& source_root, const std::st
     r.message = "Another save operation is running; try again in a moment.";
     return r;
   }
-  const std::vector<std::string> scope = ScopeFiles(source_root);
+  const std::vector<std::string> scope = ScopeFiles(source_root, profile);
   if (scope.empty()) {
-    r.message = "No saved progress was found in " + Narrow(source_root) + ".";
+    r.message = "No saved progress was found in " + Narrow(source_root) +
+                (profile.empty() ? "" : " for profile " + profile) + ".";
     return r;
   }
   std::error_code ec;
@@ -836,10 +837,101 @@ std::vector<std::string> ListProfiles(const fs::path& user_root) {
   return out;
 }
 
-std::vector<std::string> ScopeFiles(const fs::path& user_root) {
+std::vector<LocalProfile> ListLocalProfiles(const fs::path& user_root) {
+  std::vector<LocalProfile> out{{kDefaultXuid, "User"}};
+  std::istringstream in(ReadText(user_root / "profiles.toml"));
+  std::string line;
+  LocalProfile cur;
+  auto flush = [&] {
+    const std::string x = Upper(cur.xuid);
+    bool dup = false;
+    for (const LocalProfile& p : out)
+      dup = dup || p.xuid == x;
+    if (IsHex16(x) && !IsZeroXuid(x) && !dup && !cur.name.empty())
+      out.push_back({x, cur.name});
+    cur = {};
+  };
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    if (line.rfind("[[profile]]", 0) == 0) {
+      flush();
+      continue;
+    }
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos)
+      continue;
+    std::string key = line.substr(0, eq);
+    key.erase(key.find_last_not_of(" \t") + 1);
+    size_t v = line.find('"', eq);
+    std::string val;
+    if (v == std::string::npos || !ParseQuoted(line, v, &val))
+      continue;
+    if (key == "xuid")
+      cur.xuid = val;
+    else if (key == "name")
+      cur.name = val;
+  }
+  flush();
+  return out;
+}
+
+Result CreateLocalProfile(const fs::path& user_root, const std::string& name, LocalProfile* out) {
+  Result r;
+  if (name.empty() || name.size() > 15 ||
+      !std::all_of(name.begin(), name.end(), [](unsigned char c) { return c >= 0x20 && c < 0x7F && c != '"' && c != '\\'; })) {
+    r.message = "A profile name is 1 to 15 letters, digits, spaces or punctuation (no quotes or backslashes).";
+    return r;
+  }
+  std::vector<LocalProfile> profiles = ListLocalProfiles(user_root);
+  for (const LocalProfile& p : profiles) {
+    if (Upper(p.name) == Upper(name)) {
+      r.message = "A profile named \"" + p.name + "\" already exists.";
+      return r;
+    }
+  }
+  LocalProfile p;
+  p.name = name;
+  // Offline-style xuid. 3<<54 must stay clear (titles refuse such users), which the 0xE000 top
+  // bits guarantee. Never reuse a xuid that already has a folder (a profile removed from the list).
+  std::error_code ec;
+  for (int tries = 0; tries < 100 && p.xuid.empty(); ++tries) {
+    const std::string x = Upper("E0000A02D" + RandomHex(7));
+    bool used = fs::exists(user_root / x, ec);
+    for (const LocalProfile& q : profiles)
+      used = used || q.xuid == x;
+    if (!used)
+      p.xuid = x;
+  }
+  if (p.xuid.empty()) {
+    r.message = "Could not pick a new profile id.";
+    return r;
+  }
+  try {
+    std::ostringstream o;
+    o << "# AO2DC local profiles for split-screen (Player 1 is always \"User\", " << kDefaultXuid << ").\n"
+      << "# Each profile keeps its saves in user\\<xuid>. Written by the Save Manager.\n";
+    profiles.push_back(p);
+    for (size_t i = 1; i < profiles.size(); ++i)
+      o << "\n[[profile]]\nxuid = " << Quote(profiles[i].xuid) << "\nname = " << Quote(profiles[i].name) << "\n";
+    WriteTextAtomic(user_root / "profiles.toml", o.str());
+  } catch (const std::exception& e) {
+    r.message = std::string("Could not save the profile list: ") + e.what();
+    return r;
+  }
+  if (out)
+    *out = p;
+  r.ok = true;
+  r.message = "Created profile \"" + p.name + "\" (" + p.xuid + ").";
+  return r;
+}
+
+std::vector<std::string> ScopeFiles(const fs::path& user_root, const std::string& profile) {
   std::vector<std::string> out;
   std::error_code ec;
   for (const std::string& xuid : ListProfiles(user_root)) {
+    if (!profile.empty() && xuid != Upper(profile))
+      continue;
     const fs::path base = user_root / xuid / kTitle;
     for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::none, ec);
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
@@ -853,14 +945,16 @@ std::vector<std::string> ScopeFiles(const fs::path& user_root) {
     }
   }
   const fs::path ach = user_root / "achievements" / (std::string(kTitle) + ".toml");
-  if (fs::is_regular_file(ach, ec))
+  // The achievements file is Player 1's: it goes with every-profile and Player 1 operations only.
+  if ((profile.empty() || Upper(profile) == kDefaultXuid) && fs::is_regular_file(ach, ec))
     out.push_back(std::string("achievements/") + kTitle + ".toml");
   std::sort(out.begin(), out.end());
   return out;
 }
 
-Result CreateBackup(const Context& ctx, const std::string& kind, const std::string& source_note) {
-  return CreateFrom(ctx, ctx.user_root, kind, source_note);
+Result CreateBackup(const Context& ctx, const std::string& kind, const std::string& source_note,
+                    const std::string& profile) {
+  return CreateFrom(ctx, ctx.user_root, kind, source_note, profile);
 }
 
 Result ImportFromInstallation(const Context& ctx, const fs::path& older) {
@@ -914,9 +1008,14 @@ std::vector<BackupInfo> ListBackups(const fs::path& backups_root) {
   return out;
 }
 
-Result RestoreBackup(const Context& ctx, const std::string& backup_id) {
+Result RestoreBackup(const Context& ctx, const std::string& backup_id, const std::string& profile_in) {
   Result r;
   r.id = backup_id;
+  const std::string profile = Upper(profile_in);
+  if (!profile.empty() && (!IsHex16(profile) || IsZeroXuid(profile))) {
+    r.message = "That is not a profile id. Nothing was changed.";
+    return r;
+  }
   if (backup_id.empty() || backup_id[0] == '.' || backup_id.find_first_of("/\\:") != std::string::npos) {
     r.message = "That is not a backup name.";
     return r;
@@ -938,6 +1037,23 @@ Result RestoreBackup(const Context& ctx, const std::string& backup_id) {
     r.message = "The backup is damaged (" + bad + "). Nothing was changed.";
     return r;
   }
+  if (!profile.empty()) {
+    // Only this profile: its files (and the achievements file for Player 1); every other profile in
+    // the backup and on disk stays as it is.
+    if (std::find(m.profiles.begin(), m.profiles.end(), profile) == m.profiles.end()) {
+      r.message = "The backup " + backup_id + " has no saved progress for profile " + profile +
+                  ". Nothing was changed.";
+      return r;
+    }
+    std::vector<FileEntry> kept;
+    for (const FileEntry& f : m.files) {
+      const std::string first = SplitPath(f.rel)[0];
+      if (first == profile || (first == "achievements" && profile == kDefaultXuid))
+        kept.push_back(f);
+    }
+    m.files = kept;
+    m.profiles = {profile};
+  }
   for (const FileEntry& f : m.files) {
     if (!UnderRoot(ctx.user_root, ctx.user_root / fs::path(f.rel))) {
       r.message = "The backup points outside the save folder (" + f.rel + "). Nothing was changed.";
@@ -958,10 +1074,10 @@ Result RestoreBackup(const Context& ctx, const std::string& backup_id) {
   }
 
   // 2. Recovery backup of everything that exists now, verified before we go on.
-  const std::vector<std::string> existing = ScopeFiles(ctx.user_root);
+  const std::vector<std::string> existing = ScopeFiles(ctx.user_root, profile);
   std::string recovery_note;
   if (!existing.empty()) {
-    const Result rec = CreateFrom(ctx, ctx.user_root, "recovery", "before restoring " + backup_id);
+    const Result rec = CreateFrom(ctx, ctx.user_root, "recovery", "before restoring " + backup_id, profile);
     if (!rec.ok) {
       r.message = "Could not create the recovery backup of your current progress (" + rec.message +
                   ") so nothing was changed.";
@@ -1049,7 +1165,8 @@ Result RestoreBackup(const Context& ctx, const std::string& backup_id) {
   }
   RemoveAll(work);
   r.ok = true;
-  r.message = "Restored " + std::to_string(m.files.size()) + " files from " + backup_id + "." + recovery_note;
+  r.message = "Restored " + std::to_string(m.files.size()) + " files from " + backup_id +
+              (profile.empty() ? "" : " (profile " + profile + " only)") + "." + recovery_note;
   Say(ctx, "Save restore: " + r.message);
   return r;
 }
@@ -1060,13 +1177,16 @@ static fs::path PendingDir(const fs::path& user_root) {
   return user_root / kWorkDir / "pending";
 }
 
-static Result QueueItem(const Context& ctx, const std::string& action, const std::string& backup) {
+static Result QueueItem(const Context& ctx, const std::string& action, const std::string& backup,
+                        const std::string& profile) {
   Result r;
   try {
     const std::string name = StampForId() + "-" + RandomHex(4) + "-" + action + ".toml";
     std::ostringstream o;
     o << "action = " << Quote(action) << "\nbackup = " << Quote(backup) << "\nrequested = " << Quote(NowUtc())
       << "\n";
+    if (!profile.empty())
+      o << "profile = " << Quote(Upper(profile)) << "\n";
     WriteTextAtomic(PendingDir(ctx.user_root) / name, o.str());
     r.ok = true;
     r.id = name;
@@ -1076,15 +1196,15 @@ static Result QueueItem(const Context& ctx, const std::string& action, const std
   return r;
 }
 
-Result QueueBackup(const Context& ctx) {
-  Result r = QueueItem(ctx, "backup", "");
+Result QueueBackup(const Context& ctx, const std::string& profile) {
+  Result r = QueueItem(ctx, "backup", "", profile);
   if (r.ok)
     r.message = "Queued: the backup runs the next time the game starts, before it opens any save file.";
   return r;
 }
 
-Result QueueRestore(const Context& ctx, const std::string& backup_id) {
-  Result r = QueueItem(ctx, "restore", backup_id);
+Result QueueRestore(const Context& ctx, const std::string& backup_id, const std::string& profile) {
+  Result r = QueueItem(ctx, "restore", backup_id, profile);
   if (r.ok)
     r.message = "Queued: the restore runs the next time the game starts, before it opens any save file. "
                 "Close the game now and start it again.";
@@ -1120,6 +1240,8 @@ std::vector<Pending> ListPending(const fs::path& user_root) {
         p.backup = val;
       else if (key == "requested")
         p.requested = val;
+      else if (key == "profile")
+        p.profile = val;
     }
     if (p.action == "backup" || p.action == "restore")
       out.push_back(p);
@@ -1178,9 +1300,10 @@ std::vector<std::string> RunLaunchTasks(const Context& ctx) {
   for (const Pending& p : pending) {
     Result r;
     if (p.action == "backup")
-      r = CreateFrom(ctx, ctx.user_root, "queued", "queued from the Save Manager (" + p.requested + ")");
+      r = CreateFrom(ctx, ctx.user_root, "queued", "queued from the Save Manager (" + p.requested + ")",
+                     p.profile);
     else
-      r = RestoreBackup(ctx, p.backup);
+      r = RestoreBackup(ctx, p.backup, p.profile);
     lines.push_back((p.action == "backup" ? "Queued backup: " : "Queued restore: ") + r.message);
     std::error_code ec;
     if (r.ok) {

@@ -1,0 +1,106 @@
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 62cb5ca..f057b1e 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -59,6 +59,7 @@ REXCVAR_DECLARE(bool, ao2dc_readback_or_tile_flags);
+ REXCVAR_DECLARE(bool, ao2dc_readback_fill_shared_memory);
+ REXCVAR_DECLARE(std::string, readback_resolve_formats);
+ REXCVAR_DECLARE(int32_t, readback_resolve_small_bytes);
++REXCVAR_DECLARE(bool, ao2dc_disable_ssao);
+ 
+ // Legacy backend compatibility aliases for shared readback controls.
+ REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
+@@ -4585,6 +4586,55 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
+   return true;
+ }
+ 
++// AO2DC: same as Ao2dcSuppressSsao in d3d12/command_processor.cpp (see there). The game resolves
++// its SSAO to a k_8 texture, blurs it as k_8_8_8_8 over the same memory and samples it; emulated,
++// it comes out as flat horizontal stripes. With ao2dc_disable_ssao the blurred AO becomes 0xFF
++// (no occlusion) right after the blur resolve.
++namespace {
++struct Ao2dcSsaoTarget {
++  uint32_t address = 0;
++  uint32_t pitch = 0;
++  uint32_t height = 0;
++};
++thread_local Ao2dcSsaoTarget ao2dc_ssao_target_;
++
++void Ao2dcSuppressSsao(RegisterFile& regs, memory::Memory& memory, SharedMemory& shared_memory,
++                       TextureCache& texture_cache, uint32_t written_address,
++                       uint32_t written_length) {
++  if (!REXCVAR_GET(ao2dc_disable_ssao) || !written_length) {
++    return;
++  }
++  auto dest_info = regs.Get<reg::RB_COPY_DEST_INFO>();
++  auto dest_pitch = regs.Get<reg::RB_COPY_DEST_PITCH>();
++  uint32_t dest_base = regs[XE_GPU_REG_RB_COPY_DEST_BASE];
++  uint32_t format = uint32_t(dest_info.copy_dest_format);
++  uint32_t pitch = dest_pitch.copy_dest_pitch;
++  uint32_t height = dest_pitch.copy_dest_height;
++  if (format == uint32_t(xenos::TextureFormat::k_8)) {
++    ao2dc_ssao_target_ = {dest_base, pitch, height};
++    return;
++  }
++  if (format != uint32_t(xenos::TextureFormat::k_8_8_8_8) || !ao2dc_ssao_target_.pitch ||
++      dest_base != ao2dc_ssao_target_.address || pitch * 4 != ao2dc_ssao_target_.pitch ||
++      height != ao2dc_ssao_target_.height) {
++    return;
++  }
++  uint8_t* host = memory.TranslatePhysical(written_address);
++  if (!host) {
++    return;
++  }
++  std::memset(host, 0xFF, written_length);
++  texture_cache.MarkRangeAsNotScaledResolved(written_address, written_length);
++  shared_memory.MemoryInvalidationCallback(written_address, written_length, true);
++  static bool logged = false;
++  if (!logged) {
++    logged = true;
++    REXGPU_INFO("SSAO disabled: AO buffer at 0x{:08X} ({}x{} k_8) replaced with no occlusion",
++                dest_base, ao2dc_ssao_target_.pitch, height);
++  }
++}
++}  // namespace
++
+ bool VulkanCommandProcessor::IssueCopy() {
+ #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
+   SCOPE_profile_cpu_f("gpu");
+@@ -4626,9 +4676,12 @@ bool VulkanCommandProcessor::IssueCopy() {
+     }
+   }
+   if (readback_mode == ReadbackResolveMode::kDisabled || !format_wanted) {
+-    uint32_t written_address, written_length;
+-    return render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
+-                                         written_address, written_length);
++    uint32_t written_address = 0, written_length = 0;
++    bool resolved = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
++                                                  written_address, written_length);
++    Ao2dcSuppressSsao(*register_file_, *memory_, *shared_memory_, *texture_cache_, written_address,
++                      written_length);
++    return resolved;
+   }
+ 
+   return IssueCopy_ReadbackResolvePath();
+@@ -4644,6 +4697,8 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+                                      written_length)) {
+     return false;
+   }
++  Ao2dcSuppressSsao(*register_file_, *memory_, *shared_memory_, *texture_cache_, written_address,
++                    written_length);
+ 
+   if (!written_length) {
+     return true;
+@@ -4952,6 +5007,12 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+     uint8_t* destination = memory_->TranslatePhysical(written_address);
+     if (destination) {
+       std::memcpy(destination, readback.mapped_data[read_index], written_length);
++      // AO2DC: as on D3D12 - the memcpy trips the write watch, and the next use would upload this
++      // delayed (previous-frame) copy over the newer resolve, cutting the tiled lighting into
++      // 32-pixel blocks. The GPU's copy is the newest; keep it valid.
++      if (use_delayed_sync) {
++        shared_memory_->RangeWrittenByGpu(written_address, written_length);
++      }
+     }
+   }
+ 

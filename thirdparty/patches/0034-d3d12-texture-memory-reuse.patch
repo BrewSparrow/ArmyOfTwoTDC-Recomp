@@ -1,0 +1,104 @@
+diff --git a/include/rex/graphics/d3d12/texture_cache.h b/include/rex/graphics/d3d12/texture_cache.h
+index 4d845c7..66c10cd 100644
+--- a/include/rex/graphics/d3d12/texture_cache.h
++++ b/include/rex/graphics/d3d12/texture_cache.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <deque>
+ #include <functional>
+ #include <memory>
+ #include <unordered_map>
+@@ -223,6 +224,17 @@ class D3D12TextureCache final : public TextureCache {
+     uint32_t swizzle;
+   };
+ 
++  // AO2DC: resources of destroyed textures, oldest first (ao2dc_texture_pool_mb).
++  // Textures are only destroyed once the GPU is done with them, so reuse is safe.
++  struct PooledResource {
++    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
++    D3D12_RESOURCE_DESC desc;
++    D3D12_RESOURCE_STATES state;
++    uint64_t bytes;
++  };
++  std::deque<PooledResource> resource_pool_;
++  uint64_t resource_pool_bytes_ = 0;
++
+   class D3D12Texture final : public Texture {
+    public:
+     union SRVDescriptorKey {
+diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
+index 4c7ca82..29fefbc 100644
+--- a/src/graphics/d3d12/texture_cache.cpp
++++ b/src/graphics/d3d12/texture_cache.cpp
+@@ -26,12 +26,17 @@
+ #include <rex/graphics/pipeline/texture/info.h>
+ #include <rex/graphics/pipeline/texture/util.h>
+ #include <rex/graphics/xenos.h>
++#include <rex/cvar.h>
+ #include <rex/logging.h>
+ #include <rex/perf/counter.h>
+ #include <rex/math.h>
+ #include <rex/ui/d3d12/d3d12_upload_buffer_pool.h>
+ #include <rex/ui/d3d12/d3d12_util.h>
+ 
++REXCVAR_DEFINE_INT32(ao2dc_texture_pool_mb, 256, "GPU",
++                     "AO2DC, D3D12: video memory in MB for keeping the textures the cache destroys, "
++                     "to reuse for new ones of the same shape (0 = off)");
++
+ namespace rex::graphics::d3d12 {
+ 
+ // Generated with `xb buildshaders`.
+@@ -647,6 +652,8 @@ bool D3D12TextureCache::Initialize() {
+ 
+ void D3D12TextureCache::ClearCache() {
+   TextureCache::ClearCache();
++  resource_pool_.clear();
++  resource_pool_bytes_ = 0;
+ 
+   // Clear texture descriptor cache.
+   srv_descriptor_cache_free_.clear();
+@@ -1424,6 +1431,19 @@ D3D12TextureCache::D3D12Texture::D3D12Texture(D3D12TextureCache& texture_cache,
+ 
+ D3D12TextureCache::D3D12Texture::~D3D12Texture() {
+   auto& d3d12_texture_cache = static_cast<D3D12TextureCache&>(texture_cache());
++  uint64_t pool_limit = uint64_t(std::max(REXCVAR_GET(ao2dc_texture_pool_mb), 0)) << 20;
++  if (pool_limit && resource_) {
++    ID3D12Device* device = d3d12_texture_cache.command_processor_.GetD3D12Provider().GetDevice();
++    D3D12_RESOURCE_DESC desc = resource_->GetDesc();
++    uint64_t bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
++    auto& pool = d3d12_texture_cache.resource_pool_;
++    pool.push_back({std::move(resource_), desc, resource_state_, bytes});
++    d3d12_texture_cache.resource_pool_bytes_ += bytes;
++    while (d3d12_texture_cache.resource_pool_bytes_ > pool_limit) {
++      d3d12_texture_cache.resource_pool_bytes_ -= pool.front().bytes;
++      pool.pop_front();
++    }
++  }
+   for (const auto& descriptor_pair : srv_descriptors_) {
+     d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_pair.second);
+   }
+@@ -1549,7 +1569,21 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
+   // Assuming untiling will be the next operation.
+   D3D12_RESOURCE_STATES resource_state = D3D12_RESOURCE_STATE_COPY_DEST;
+   Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+-  if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesDefault,
++  for (auto it = resource_pool_.rbegin(); it != resource_pool_.rend(); ++it) {
++    const D3D12_RESOURCE_DESC& pooled = it->desc;
++    if (pooled.Dimension == desc.Dimension && pooled.Width == desc.Width &&
++        pooled.Height == desc.Height && pooled.DepthOrArraySize == desc.DepthOrArraySize &&
++        pooled.MipLevels == desc.MipLevels && pooled.Format == desc.Format &&
++        pooled.Flags == desc.Flags) {
++      resource = std::move(it->resource);
++      resource_state = it->state;
++      resource_pool_bytes_ -= it->bytes;
++      resource_pool_.erase(std::next(it).base());
++      break;
++    }
++  }
++  if (!resource &&
++      FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesDefault,
+                                              provider.GetHeapFlagCreateNotZeroed(), &desc,
+                                              resource_state, nullptr, IID_PPV_ARGS(&resource)))) {
+     return nullptr;

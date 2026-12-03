@@ -1,0 +1,106 @@
+diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
+index 2be0e8e..4c7ca82 100644
+--- a/src/graphics/d3d12/texture_cache.cpp
++++ b/src/graphics/d3d12/texture_cache.cpp
+@@ -1923,6 +1923,36 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+     } else {
+       source_box_ptr = nullptr;
+     }
++    {
++      // AO2DC diagnostic: a copy larger than the destination level removes the device.
++      D3D12_RESOURCE_DESC dst_desc = texture_resource->GetDesc();
++      // Block-compressed levels are copied in whole blocks, so round the level size up.
++      uint32_t dst_w = rex::align(std::max(uint32_t(dst_desc.Width) >> level, uint32_t(1)),
++                                  host_block_width);
++      uint32_t dst_h =
++          rex::align(std::max(dst_desc.Height >> level, uint32_t(1)), host_block_height);
++      const D3D12_SUBRESOURCE_FOOTPRINT& fp = location_source.PlacedFootprint.Footprint;
++      uint32_t src_w = source_box_ptr ? source_box.right - source_box.left : fp.Width;
++      uint32_t src_h = source_box_ptr ? source_box.bottom - source_box.top : fp.Height;
++      if (src_w > dst_w || src_h > dst_h) {
++        REXGPU_ERROR(
++            "AO2DC texture copy out of bounds: key scaled={} {}x{} fmt {} mips {} level {} packed {} "
++            "scale {}x{} src {}x{} (box {}) dst {}x{} (desc {}x{}, {} mips) - clamping",
++            uint32_t(texture_key.scaled_resolve), width, height, uint32_t(guest_format),
++            texture_level_count, level, level_packed, texture_resolution_scale_x,
++            texture_resolution_scale_y, src_w, src_h, source_box_ptr ? 1 : 0, dst_w, dst_h,
++            uint32_t(dst_desc.Width), dst_desc.Height, uint32_t(dst_desc.MipLevels));
++        if (!source_box_ptr) {
++          source_box.left = source_box.top = source_box.front = 0;
++          source_box.right = src_w;
++          source_box.bottom = src_h;
++          source_box.back = fp.Depth;
++          source_box_ptr = &source_box;
++        }
++        source_box.right = source_box.left + std::min(src_w, dst_w);
++        source_box.bottom = source_box.top + std::min(src_h, dst_h);
++      }
++    }
+     for (uint32_t slice = 0; slice < array_size; ++slice) {
+       command_list.D3DCopyTextureRegion(&location_dest, 0, 0, 0, &location_source, source_box_ptr);
+       location_dest.SubresourceIndex += texture_level_count;
+@@ -1995,6 +2025,11 @@ ID3D12Resource* D3D12TextureCache::D3D12Texture::GetOrCreate3DAs2DResource(
+   desc.Alignment = 0;
+   desc.Width = key().GetWidth();
+   desc.Height = key().GetHeight();
++  if (key().scaled_resolve) {
++    // key_2d keeps scaled_resolve, so the loader writes a resolution-scaled level.
++    desc.Width *= d3d12_cache.draw_resolution_scale_x();
++    desc.Height *= d3d12_cache.draw_resolution_scale_y();
++  }
+   desc.DepthOrArraySize = 1;
+   desc.MipLevels = 1;
+   desc.Format = d3d12_cache.GetDXGIResourceFormat(key());
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index 6d68aa6..620e04c 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <cstring>
+ #include <array>
++#include <bit>
+ #include <set>
+ #include <mutex>
+ #include <algorithm>
+@@ -84,6 +85,12 @@ REXCVAR_DEFINE_INT32(resolution_scale, 1, "GPU",
+     .range(1, 8)
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
++REXCVAR_DEFINE_INT32(scaled_resolve_min_coverage_percent, 50, "GPU",
++                     "AO2DC: a texture is treated as a resolution-scaled resolve target only when at "
++                     "least this percentage of its pages was scaled-resolved (0 = any page, stock "
++                     "behavior). 50 keeps 3D scenes from turning black above 1x.")
++    .range(0, 100);
++
+ REXCVAR_DEFINE_BOOL(pre_mask_resolve_l2_block, true, "GPU",
+                     "Pre-mask scaled resolve L2 blocks to the write range before iterating");
+ 
+@@ -1081,6 +1088,9 @@ bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled, uint32_t lengt
+   uint32_t l2_block_first = block_first >> 6;
+   uint32_t l2_block_last = block_last >> 6;
+   auto global_lock = global_critical_region_.Acquire();
++  const uint32_t min_coverage_percent =
++      uint32_t(std::clamp(REXCVAR_GET(scaled_resolve_min_coverage_percent), 0, 100));
++  uint64_t pages_scaled = 0;
+   for (uint32_t i = l2_block_first; i <= l2_block_last; ++i) {
+     uint64_t l2_block = scaled_resolve_pages_l2_[i];
+     if (i == l2_block_first) {
+@@ -1101,11 +1111,15 @@ bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled, uint32_t lengt
+         check_bits &= (UINT32_C(1) << ((page_last & 31) + 1)) - 1;
+       }
+       if (scaled_resolve_pages_[block_index] & check_bits) {
+-        return true;
++        if (!min_coverage_percent) {
++          return true;
++        }
++        pages_scaled += uint32_t(std::popcount(scaled_resolve_pages_[block_index] & check_bits));
+       }
+     }
+   }
+-  return false;
++  uint64_t pages_total = uint64_t(page_last) - page_first + 1;
++  return min_coverage_percent && pages_scaled * 100 >= pages_total * min_coverage_percent;
+ }
+ 
+ void TextureCache::ScaledResolveGlobalWatchCallbackThunk(

@@ -1,0 +1,572 @@
+diff --git a/include/rex/system/kernel_state.h b/include/rex/system/kernel_state.h
+index 9b9cf9e..f11e510 100644
+--- a/include/rex/system/kernel_state.h
++++ b/include/rex/system/kernel_state.h
+@@ -10,6 +10,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <array>
+ #include <atomic>
+ #include <condition_variable>
+ #include <filesystem>
+@@ -200,6 +201,18 @@ class KernelState {
+   xam::AppManager* app_manager() const { return app_manager_.get(); }
+   xam::ContentManager* content_manager() const { return content_manager_.get(); }
+   xam::UserProfile* user_profile() const { return user_profile_.get(); }
++  // AO2DC split-screen: the profile signed in at a user index (0 is always user_profile()), or null.
++  // Profile objects live until shutdown, so a pointer stays valid after its user signs out.
++  xam::UserProfile* user_profile(uint32_t user_index) const;
++  // The signed-in profile with this xuid, or null.
++  xam::UserProfile* user_profile_by_xuid(uint64_t xuid) const;
++  // Signs a local profile in at user index 1-3 and broadcasts XN_SYS_SIGNINCHANGED. Refused when the
++  // index is out of range or the xuid is signed in at another index (also Player 1's xuid).
++  bool SignInLocalUser(uint32_t user_index, uint64_t xuid, const std::string& name,
++                       std::string* error = nullptr);
++  void SignOutLocalUser(uint32_t user_index);
++  // Bit n set: user index n is signed in.
++  uint32_t signed_in_users_mask() const;
+ 
+   // Access must be guarded by the global critical region.
+   util::ObjectTable* object_table() { return &object_table_; }
+@@ -354,6 +367,9 @@ class KernelState {
+   std::unique_ptr<xam::AppManager> app_manager_;
+   std::unique_ptr<xam::ContentManager> content_manager_;
+   std::unique_ptr<xam::UserProfile> user_profile_;
++  mutable std::mutex local_users_mutex_;
++  std::array<xam::UserProfile*, 4> local_users_{};  // [0] unused (user_profile_)
++  std::vector<std::unique_ptr<xam::UserProfile>> local_profiles_;  // owners of local_users_
+ 
+   rex::thread::global_critical_region global_critical_region_;
+ 
+diff --git a/include/rex/system/xam/content_manager.h b/include/rex/system/xam/content_manager.h
+index 39fb8d5..42f1659 100644
+--- a/include/rex/system/xam/content_manager.h
++++ b/include/rex/system/xam/content_manager.h
+@@ -36,6 +36,8 @@ namespace rex {
+ namespace system {
+ namespace xam {
+ 
++class UserProfile;
++
+ // If set in XCONTENT_AGGREGATE_DATA, will be substituted with the running
+ // titles ID
+ // TODO: check if actual x360 kernel/xam has a value similar to this
+@@ -174,6 +176,8 @@ class ContentManager {
+                                  XContentType content_type, XCONTENT_AGGREGATE_DATA& data) const;
+ 
+   std::filesystem::path ResolveGameUserContentPath();
++  // AO2DC: the per-game settings folder of a given local profile (Player 1 keeps its old path).
++  std::filesystem::path ResolveGameUserContentPath(const UserProfile* profile);
+   bool IsContentOpen(const XCONTENT_AGGREGATE_DATA& data) const;
+   void CloseOpenedFilesFromContent(const std::string_view root_name);
+ 
+diff --git a/include/rex/system/xam/user_profile.h b/include/rex/system/xam/user_profile.h
+index ec37017..6ee3106 100644
+--- a/include/rex/system/xam/user_profile.h
++++ b/include/rex/system/xam/user_profile.h
+@@ -215,6 +215,8 @@ class UserProfile {
+   };
+ 
+   UserProfile();
++  // AO2DC: a local profile with its own xuid and name (split-screen players 2-4).
++  UserProfile(uint64_t xuid, std::string name);
+ 
+   uint64_t xuid() const { return xuid_; }
+   std::string name() const { return name_; }
+diff --git a/src/kernel/xam/xam_content.cpp b/src/kernel/xam/xam_content.cpp
+index 0e38f1e..ee5a089 100644
+--- a/src/kernel/xam/xam_content.cpp
++++ b/src/kernel/xam/xam_content.cpp
+@@ -29,6 +29,30 @@ namespace xam {
+ using namespace rex::system;
+ using namespace rex::system::xam;
+ 
++// AO2DC split-screen: content belongs to the profile signed in at user_index. 0, 0xFF (any user)
++// and 0xFE (internal) mean Player 1. An index 1-3 with nobody signed in has no content, so a guest
++// player can never read or write another profile's saves.
++static bool ContentXuid(uint32_t user_index, uint64_t* xuid) {
++  if (user_index == 0 || user_index >= 4) {
++    *xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++    return true;
++  }
++  auto* profile = REX_KERNEL_STATE()->user_profile(user_index);
++  if (!profile) {
++    return false;
++  }
++  *xuid = profile->xuid();
++  return true;
++}
++
++static uint32_t NoSuchUser(uint32_t overlapped) {
++  if (overlapped) {
++    REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped, X_ERROR_NO_SUCH_USER);
++    return X_ERROR_IO_PENDING;
++  }
++  return X_ERROR_NO_SUCH_USER;
++}
++
+ u32 XamContentGetLicenseMask_entry(mapped_u32 mask_ptr, mapped_void overlapped_ptr) {
+   // Each bit in the mask represents a granted license. Available licenses
+   // seems to vary from game to game, but most appear to use bit 0 to indicate
+@@ -62,10 +86,16 @@ u32 XamContentCreateEnumerator_entry(u32 user_index, u32 device_id, u32 content_
+                                      u32 content_flags, u32 items_per_enumerate,
+                                      mapped_u32 buffer_size_ptr, mapped_u32 handle_out) {
+   assert_not_null(handle_out);
++  uint64_t xuid = 0;
++  if (!ContentXuid(user_index, &xuid)) {
++    if (buffer_size_ptr) {
++      *buffer_size_ptr = 0;
++    }
++    return X_ERROR_NO_SUCH_USER;
++  }
+   REXKRNL_INFO(
+       "AO2DC save trace: XamContentCreateEnumerator user={} device={:#x} type={:#x} flags={:#x} title={:08X} xuid={:016X}",
+-      user_index, device_id, content_type, content_flags, REX_KERNEL_STATE()->title_id(),
+-      REX_KERNEL_STATE()->user_profile()->xuid());
++      user_index, device_id, content_type, content_flags, REX_KERNEL_STATE()->title_id(), xuid);
+ 
+   auto device_info = device_id == 0 ? nullptr : GetDummyDeviceInfo(device_id);
+   if ((device_id && device_info == nullptr) || !handle_out) {
+@@ -79,8 +109,6 @@ u32 XamContentCreateEnumerator_entry(u32 user_index, u32 device_id, u32 content_
+     *buffer_size_ptr = sizeof(XCONTENT_DATA) * items_per_enumerate;
+   }
+ 
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
+-
+   auto e = make_object<XStaticEnumerator<XCONTENT_DATA>>(REX_KERNEL_STATE(), items_per_enumerate);
+   auto result = e->Initialize(0xFF, 0xFE, 0x20005, 0x20007, 0);
+   if (XFAILED(result)) {
+@@ -125,7 +153,11 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
+                        u32 content_data_size, u32 flags, mapped_u32 disposition_ptr,
+                        mapped_u32 license_mask_ptr, u32 cache_size, u64 content_size,
+                        mapped_void overlapped_ptr) {
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  // The xuid is fixed here: a later sign-out cannot redirect this (possibly deferred) operation.
++  uint64_t xuid = 0;
++  if (!ContentXuid(user_index, &xuid)) {
++    return NoSuchUser(overlapped_ptr ? overlapped_ptr.guest_address() : 0);
++  }
+ 
+   XCONTENT_AGGREGATE_DATA content_data;
+   if (content_data_size == sizeof(XCONTENT_DATA)) {
+@@ -312,7 +344,10 @@ u32 XamContentGetCreator_entry(u32 user_index, mapped_void content_data_ptr,
+                                mapped_void overlapped_ptr) {
+   auto result = X_ERROR_SUCCESS;
+ 
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  uint64_t xuid = 0;
++  if (!ContentXuid(user_index, &xuid)) {
++    return NoSuchUser(overlapped_ptr ? overlapped_ptr.guest_address() : 0);
++  }
+   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+ 
+   bool content_exists = REX_KERNEL_STATE()->content_manager()->ContentExists(xuid, content_data);
+@@ -347,7 +382,10 @@ u32 XamContentGetThumbnail_entry(u32 user_index, mapped_void content_data_ptr,
+                                  mapped_void overlapped_ptr) {
+   assert_not_null(buffer_size_ptr);
+   uint32_t buffer_size = *buffer_size_ptr;
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  uint64_t xuid = 0;
++  if (!ContentXuid(user_index, &xuid)) {
++    return NoSuchUser(overlapped_ptr ? overlapped_ptr.guest_address() : 0);
++  }
+   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+ 
+   // Get thumbnail (if it exists).
+@@ -382,7 +420,10 @@ u32 XamContentGetThumbnail_entry(u32 user_index, mapped_void content_data_ptr,
+ u32 XamContentSetThumbnail_entry(u32 user_index, mapped_void content_data_ptr,
+                                  mapped_void buffer_ptr, u32 buffer_size,
+                                  mapped_void overlapped_ptr) {
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  uint64_t xuid = 0;
++  if (!ContentXuid(user_index, &xuid)) {
++    return NoSuchUser(overlapped_ptr ? overlapped_ptr.guest_address() : 0);
++  }
+   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+ 
+   // Buffer is PNG data.
+@@ -400,7 +441,10 @@ u32 XamContentSetThumbnail_entry(u32 user_index, mapped_void content_data_ptr,
+ 
+ u32 XamContentDelete_entry(u32 user_index, mapped_void content_data_ptr,
+                            mapped_void overlapped_ptr) {
+-  uint64_t xuid = REX_KERNEL_STATE()->user_profile()->xuid();
++  uint64_t xuid = 0;
++  if (!ContentXuid(user_index, &xuid)) {
++    return NoSuchUser(overlapped_ptr ? overlapped_ptr.guest_address() : 0);
++  }
+   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+ 
+   auto result = REX_KERNEL_STATE()->content_manager()->DeleteContent(xuid, content_data);
+diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
+index 8778066..75c583e 100644
+--- a/src/kernel/xam/xam_user.cpp
++++ b/src/kernel/xam/xam_user.cpp
+@@ -36,6 +36,11 @@ namespace xam {
+ using namespace rex::system;
+ using namespace rex::system::xam;
+ 
++// AO2DC split-screen: the profile signed in at user_index (0-3), or null.
++static UserProfile* ProfileAt(uint32_t user_index) {
++  return user_index < 4 ? REX_KERNEL_STATE()->user_profile(user_index) : nullptr;
++}
++
+ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+   assert_true(type_mask == 1 || type_mask == 2 || type_mask == 3 || type_mask == 4 ||
+               type_mask == 7);
+@@ -45,15 +50,9 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+   uint32_t result = X_E_NO_SUCH_USER;
+   uint64_t xuid = 0;
+   if (user_index < 4) {
+-    if (user_index == 0) {
+-      const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+-      auto type = user_profile->type() & type_mask;
+-      if (type & (2 | 4)) {
+-        // maybe online profile?
+-        xuid = user_profile->xuid();
+-        result = X_E_SUCCESS;
+-      } else if (type & 1) {
+-        // maybe offline profile?
++    if (auto* user_profile = ProfileAt(user_index)) {
++      // offline (1), online (2) or either (4) xuid: local profiles have one xuid for all.
++      if (user_profile->type() & type_mask & (1 | 2 | 4)) {
+         xuid = user_profile->xuid();
+         result = X_E_SUCCESS;
+       }
+@@ -67,11 +66,8 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+ 
+ u32 XamUserGetSigninState_entry(u32 user_index) {
+   uint32_t signin_state = 0;
+-  if (user_index < 4) {
+-    if (user_index == 0) {
+-      const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+-      signin_state = user_profile->signin_state();
+-    }
++  if (auto* user_profile = ProfileAt(user_index)) {
++    signin_state = user_profile->signin_state();
+   }
+   return signin_state;
+ }
+@@ -92,11 +88,11 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
+   }
+ 
+   std::memset(info, 0, sizeof(X_USER_SIGNIN_INFO));
+-  if (user_index) {
++  auto* user_profile = ProfileAt(user_index);
++  if (!user_profile) {
+     return X_E_NO_SUCH_USER;
+   }
+ 
+-  const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+   info->xuid = user_profile->xuid();
+   info->signin_state = user_profile->signin_state();
+   rex::string::copy_truncating(info->name, user_profile->name(), rex::countof(info->name));
+@@ -108,11 +104,11 @@ u32 XamUserGetName_entry(u32 user_index, mapped_string buffer, u32 buffer_len) {
+     return X_E_INVALIDARG;
+   }
+ 
+-  if (user_index) {
++  auto* user_profile = ProfileAt(user_index);
++  if (!user_profile) {
+     return X_E_NO_SUCH_USER;
+   }
+ 
+-  const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+   const auto& user_name = user_profile->name();
+   rex::string::copy_truncating(buffer, user_name, std::min(buffer_len, uint32_t(16)));
+   return X_E_SUCCESS;
+@@ -123,7 +119,8 @@ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_l
+     return X_E_INVALIDARG;
+   }
+ 
+-  if (user_index) {
++  auto* user_profile = ProfileAt(user_index);
++  if (!user_profile) {
+     return X_E_NO_SUCH_USER;
+   }
+ 
+@@ -131,7 +128,6 @@ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_l
+     return X_E_INVALIDARG;
+   }
+ 
+-  const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+   auto user_name = rex::string::to_utf16(user_profile->name());
+   rex::string::copy_and_swap_truncating(buffer, user_name, std::min(buffer_len, uint32_t(16)));
+   return X_E_SUCCESS;
+@@ -149,14 +145,15 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+                                       be<uint32_t>* setting_ids, uint32_t unk,
+                                       be<uint32_t>* buffer_size_ptr, uint8_t* buffer,
+                                       XAM_OVERLAPPED* overlapped) {
++  // AO2DC: the profile is the signed-in one with the given xuid, or the one at user_index.
++  UserProfile* user_profile = nullptr;
+   if (!xuid_count) {
+     assert_null(xuids);
++    user_profile = ProfileAt(user_index);
+   } else {
+     assert_true(xuid_count == 1);
+     assert_not_null(xuids);
+-    // TODO(gibbed): allow proper lookup of arbitrary XUIDs
+-    const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+-    assert_true(static_cast<uint64_t>(xuids[0]) == user_profile->xuid());
++    user_profile = REX_KERNEL_STATE()->user_profile_by_xuid(static_cast<uint64_t>(xuids[0]));
+     // TODO(gibbed): we assert here, but in case a title passes xuid_count > 1
+     // until it's implemented for release builds...
+     xuid_count = 1;
+@@ -211,8 +208,7 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+   // Title ID = 0 means us.
+   // 0xfffe07d1 = profile?
+ 
+-  if (!xuids && user_index) {
+-    // Only support user 0.
++  if (!user_profile) {
+     if (overlapped) {
+       REX_KERNEL_STATE()->CompleteOverlappedImmediate(
+           REX_KERNEL_MEMORY()->HostToGuestVirtual(overlapped), X_ERROR_NO_SUCH_USER);
+@@ -221,8 +217,6 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+     return X_ERROR_NO_SUCH_USER;
+   }
+ 
+-  const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+-
+   // First call asks for size (fill buffer_size_ptr).
+   // Second call asks for buffer contents with that size.
+ 
+@@ -308,8 +302,8 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
+     return X_ERROR_INVALID_PARAMETER;
+   }
+ 
+-  if (user_index) {
+-    // Only support user 0.
++  auto* user_profile = ProfileAt(user_index);
++  if (!user_profile) {
+     if (overlapped) {
+       REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped.guest_address(),
+                                                       X_ERROR_NO_SUCH_USER);
+@@ -319,7 +313,6 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
+   }
+ 
+   // Update and save settings.
+-  const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+ 
+   for (uint32_t n = 0; n < setting_count; ++n) {
+     const X_USER_PROFILE_SETTING& setting = settings[n];
+@@ -377,7 +370,7 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value)
+       return X_ERROR_INVALID_PARAMETER;
+     }
+ 
+-    if (user_index) {
++    if (!ProfileAt(user_index)) {
+       return X_ERROR_NO_SUCH_USER;
+     }
+   }
+@@ -444,8 +437,7 @@ u32 XamUserAreUsersFriends_entry(u32 user_index, u32 unk1, u32 unk2, mapped_u32
+   if (user_index >= 4) {
+     result = X_ERROR_INVALID_PARAMETER;
+   } else {
+-    if (user_index == 0) {
+-      const auto& user_profile = REX_KERNEL_STATE()->user_profile();
++    if (auto* user_profile = ProfileAt(user_index)) {
+       if (user_profile->signin_state() == 0) {
+         result = X_ERROR_NOT_LOGGED_ON;
+       } else {
+@@ -454,7 +446,6 @@ u32 XamUserAreUsersFriends_entry(u32 user_index, u32 unk1, u32 unk2, mapped_u32
+         result = X_ERROR_SUCCESS;
+       }
+     } else {
+-      // Only support user 0.
+       result = X_ERROR_NO_SUCH_USER;  // if user is local -> X_ERROR_NOT_LOGGED_ON
+     }
+   }
+@@ -480,8 +471,9 @@ u32 XamShowSigninUI_entry(u32 unk, u32 unk_mask) {
+ 
+   // To fix game modes that display a 4 profile signin UI (even if playing
+   // alone):
+-  // XN_SYS_SIGNINCHANGED
+-  REX_KERNEL_STATE()->BroadcastNotification(0x0000000A, 1);
++  // XN_SYS_SIGNINCHANGED, with the users that really are signed in (AO2DC: a Player 2 profile
++  // chosen in the Save Manager counts).
++  REX_KERNEL_STATE()->BroadcastNotification(0x0000000A, REX_KERNEL_STATE()->signed_in_users_mask());
+   // Games seem to sit and loop until we trigger this notification:
+   // XN_SYS_UI (off)
+   REX_KERNEL_STATE()->BroadcastNotification(0x00000009, 0);
+diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
+index 697399c..9b8faa2 100644
+--- a/src/system/kernel_state.cpp
++++ b/src/system/kernel_state.cpp
+@@ -1118,6 +1118,105 @@ void KernelState::UnregisterNotifyListener(XNotifyListener* listener) {
+   }
+ }
+ 
++xam::UserProfile* KernelState::user_profile(uint32_t user_index) const {
++  if (user_index == 0) {
++    return user_profile_.get();
++  }
++  if (user_index >= local_users_.size()) {
++    return nullptr;
++  }
++  std::lock_guard<std::mutex> lock(local_users_mutex_);
++  return local_users_[user_index];
++}
++
++xam::UserProfile* KernelState::user_profile_by_xuid(uint64_t xuid) const {
++  if (user_profile_ && user_profile_->xuid() == xuid) {
++    return user_profile_.get();
++  }
++  std::lock_guard<std::mutex> lock(local_users_mutex_);
++  for (xam::UserProfile* p : local_users_) {
++    if (p && p->xuid() == xuid) {
++      return p;
++    }
++  }
++  return nullptr;
++}
++
++uint32_t KernelState::signed_in_users_mask() const {
++  uint32_t mask = 1;  // user 0 is always signed in
++  std::lock_guard<std::mutex> lock(local_users_mutex_);
++  for (uint32_t i = 1; i < local_users_.size(); ++i) {
++    if (local_users_[i]) {
++      mask |= 1u << i;
++    }
++  }
++  return mask;
++}
++
++bool KernelState::SignInLocalUser(uint32_t user_index, uint64_t xuid, const std::string& name,
++                                  std::string* error) {
++  auto fail = [&](const char* why) {
++    if (error) {
++      *error = why;
++    }
++    REXSYS_WARN("AO2DC profiles: sign-in of {:016X} at user {} refused: {}", xuid, user_index, why);
++    return false;
++  };
++  if (user_index == 0 || user_index >= local_users_.size()) {
++    return fail("only user indices 1-3 can be signed in");
++  }
++  if (!xuid || (xuid & 0x00C0000000000000ull) || (user_profile_ && xuid == user_profile_->xuid())) {
++    return fail("that profile id cannot be used");
++  }
++  {
++    std::lock_guard<std::mutex> lock(local_users_mutex_);
++    for (uint32_t i = 1; i < local_users_.size(); ++i) {
++      if (i != user_index && local_users_[i] && local_users_[i]->xuid() == xuid) {
++        return fail("that profile is already signed in as another player");
++      }
++    }
++    if (local_users_[user_index] && local_users_[user_index]->xuid() == xuid) {
++      return true;  // already signed in there
++    }
++    if (local_users_[user_index]) {
++      // A direct swap leaves the signed-in mask unchanged, so the game could keep the previous
++      // profile's progress in memory and save it under the new one. The game must see a sign-out first.
++      return fail("another profile is signed in as that player; sign it out first");
++    }
++    xam::UserProfile* profile = nullptr;
++    for (auto& p : local_profiles_) {
++      if (p->xuid() == xuid) {
++        profile = p.get();
++      }
++    }
++    if (!profile) {
++      local_profiles_.push_back(std::make_unique<xam::UserProfile>(xuid, name));
++      profile = local_profiles_.back().get();
++      profile->set_kernel_state(this);
++    }
++    local_users_[user_index] = profile;
++  }
++  REXSYS_INFO("AO2DC profiles: {} ({:016X}) signed in as user {}", name, xuid, user_index);
++  BroadcastNotification(0x0000000A /* XN_SYS_SIGNINCHANGED */, signed_in_users_mask());
++  return true;
++}
++
++void KernelState::SignOutLocalUser(uint32_t user_index) {
++  if (user_index == 0 || user_index >= local_users_.size()) {
++    return;
++  }
++  {
++    std::lock_guard<std::mutex> lock(local_users_mutex_);
++    if (!local_users_[user_index]) {
++      return;
++    }
++    REXSYS_INFO("AO2DC profiles: {:016X} signed out of user {}", local_users_[user_index]->xuid(),
++                user_index);
++    local_users_[user_index] = nullptr;
++  }
++  BroadcastNotification(0x0000000A /* XN_SYS_SIGNINCHANGED */, signed_in_users_mask());
++}
++
+ void KernelState::BroadcastNotification(XNotificationID id, uint32_t data) {
+   std::vector<object_ref<XNotifyListener>> snapshot;
+   {
+diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
+index d30ee43..8950e74 100644
+--- a/src/system/xam/content_manager.cpp
++++ b/src/system/xam/content_manager.cpp
+@@ -21,6 +21,7 @@
+ #include <rex/filesystem/devices/host_path_device.h>
+ #include <rex/filesystem/devices/stfs_container_device.h>
+ #include <rex/string.h>
++#include <rex/system/xam/user_profile.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/xam/content_device.h>
+ #include <rex/system/xam/content_manager.h>
+@@ -450,8 +451,16 @@ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
+ }
+ 
+ std::filesystem::path ContentManager::ResolveGameUserContentPath() {
++  return ResolveGameUserContentPath(kernel_state_->user_profile());
++}
++
++std::filesystem::path ContentManager::ResolveGameUserContentPath(const UserProfile* profile) {
+   auto title_id = fmt::format("{:08X}", kernel_state_->title_id());
+-  auto user_name = rex::to_path(kernel_state_->user_profile()->name());
++  // Player 1 (the default profile) keeps its name-based folder; other local profiles use their xuid,
++  // so two profiles never share settings.
++  auto user_name = profile == kernel_state_->user_profile()
++                       ? rex::to_path(profile->name())
++                       : rex::to_path(fmt::format("{:016X}", profile->xuid()));
+ 
+   // Per-game per-profile data location:
+   // content_root/title_id/profile/user_name
+diff --git a/src/system/xam/user_profile.cpp b/src/system/xam/user_profile.cpp
+index a77f5e6..77a0b72 100644
+--- a/src/system/xam/user_profile.cpp
++++ b/src/system/xam/user_profile.cpp
+@@ -21,12 +21,12 @@ namespace rex {
+ namespace system {
+ namespace xam {
+ 
+-UserProfile::UserProfile() {
+-  // 58410A1F checks the user XUID against a mask of 0x00C0000000000000 (3<<54),
+-  // if non-zero, it prevents the user from playing the game.
+-  // "You do not have permissions to perform this operation."
+-  xuid_ = 0xB13EBABEBABEBABE;
+-  name_ = "User";
++// 58410A1F checks the user XUID against a mask of 0x00C0000000000000 (3<<54),
++// if non-zero, it prevents the user from playing the game.
++// "You do not have permissions to perform this operation."
++UserProfile::UserProfile() : UserProfile(0xB13EBABEBABEBABE, "User") {}
++
++UserProfile::UserProfile(uint64_t xuid, std::string name) : xuid_(xuid), name_(std::move(name)) {
+ 
+   // https://cs.rin.ru/forum/viewtopic.php?f=38&t=60668&hilit=gfwl+live&start=195
+   // https://github.com/arkem/py360/blob/master/py360/constants.py
+@@ -133,7 +133,7 @@ UserProfile::Setting* UserProfile::GetSetting(uint32_t setting_id) {
+ 
+ void UserProfile::LoadSetting(UserProfile::Setting* setting) {
+   if (setting->is_title_specific()) {
+-    auto content_dir = kernel_state_->content_manager()->ResolveGameUserContentPath();
++    auto content_dir = kernel_state_->content_manager()->ResolveGameUserContentPath(this);
+     auto setting_id = fmt::format("{:08X}", setting->setting_id);
+     auto file_path = content_dir / setting_id;
+     auto file = rex::filesystem::OpenFile(file_path, "rb");
+@@ -158,7 +158,7 @@ void UserProfile::LoadSetting(UserProfile::Setting* setting) {
+ void UserProfile::SaveSetting(UserProfile::Setting* setting) {
+   if (setting->is_title_specific()) {
+     auto serialized_setting = setting->Serialize();
+-    auto content_dir = kernel_state_->content_manager()->ResolveGameUserContentPath();
++    auto content_dir = kernel_state_->content_manager()->ResolveGameUserContentPath(this);
+     std::filesystem::create_directories(content_dir);
+     auto setting_id = fmt::format("{:08X}", setting->setting_id);
+     auto file_path = content_dir / setting_id;

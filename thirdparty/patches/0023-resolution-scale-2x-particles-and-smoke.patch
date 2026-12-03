@@ -1,0 +1,1489 @@
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+index 2ba00cf..a355883 100644
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -612,6 +612,10 @@ class D3D12CommandProcessor : public CommandProcessor {
+     uint32_t pixel_size_log2;
+     uint32_t tile_count;
+     uint32_t half_pixel_offset;
++    // AO2DC: combine the whole scale_x * scale_y block instead of picking one sample.
++    // 64 bpp: 1 = x min, y max (per-tile min/max depth); 2 = the same, 8-in-32 byte-swapped.
++    // 32 bpp: 3 = per-byte max (per-tile flags).
++    uint32_t combine;
+   };
+   enum class ResolveDownscaleRootParameter : UINT {
+     kConstants,
+diff --git a/include/rex/graphics/d3d12/shared_memory.h b/include/rex/graphics/d3d12/shared_memory.h
+index 5100818..d41a863 100644
+--- a/include/rex/graphics/d3d12/shared_memory.h
++++ b/include/rex/graphics/d3d12/shared_memory.h
+@@ -56,6 +56,8 @@ class D3D12SharedMemory : public SharedMemory {
+   }
+   // Makes the buffer usable as a source for copy commands.
+   void UseAsCopySource() { CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_SOURCE); }
++  // AO2DC: makes the buffer usable as a destination for copy commands.
++  void UseAsCopyDestination() { CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST); }
+   // Must be called when doing draws/dispatches modifying data within the shared
+   // memory buffer as a UAV, to make sure that when UseForWriting is called the
+   // next time, a UAV barrier will be done, and subsequent overlapping UAV
+diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
+index d26cd4f..5d2db2e 100644
+--- a/include/rex/graphics/pipeline/texture/cache.h
++++ b/include/rex/graphics/pipeline/texture/cache.h
+@@ -81,6 +81,8 @@ class TextureCache {
+   virtual void BeginFrame();
+ 
+   void MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled);
++  // AO2DC: memory written by memexport holds 1x data, so it is no longer a scaled resolve.
++  void MarkRangeAsNotScaledResolved(uint32_t start_unscaled, uint32_t length_unscaled);
+   // Ensures the memory backing the range in the scaled resolve address space is
+   // allocated and returns whether it is.
+   virtual bool EnsureScaledResolveMemoryCommitted(uint32_t /*start_unscaled*/,
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index 5b2de98..744cdb0 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -130,6 +130,20 @@ void Ao2dcOcclFlush(bool host_available) {
+   ao2dc_occl.next = next;
+ }
+ }  // namespace
++REXCVAR_DEFINE_BOOL(ao2dc_memexport_unscales, true, "GPU/D3D12",
++                    "AO2DC: with resolution scaling, memory written by memexport stops counting as "
++                    "a scaled resolve, so textures read it at 1x instead of stale scaled data");
++// The readback fixes below are also used by the Vulkan backend, so they live outside the
++// rex::graphics::d3d12 namespace.
++REXCVAR_DEFINE_BOOL(ao2dc_readback_min_max_tiles, true, "GPU",
++                    "AO2DC: at resolution scale > 1, read back k_32_32_FLOAT resolves (the "
++                    "per-tile min/max depth) as the min/max over each scaled block, not one sample");
++REXCVAR_DEFINE_BOOL(ao2dc_readback_or_tile_flags, true, "GPU",
++                    "AO2DC: at resolution scale > 1, read back small k_8_8_8_8 resolves (the "
++                    "per-tile flags) as the per-channel max over each scaled block");
++REXCVAR_DEFINE_BOOL(ao2dc_readback_fill_shared_memory, true, "GPU",
++                    "AO2DC: at resolution scale > 1, also write read-back resolves (downscaled to "
++                    "1x) into GPU shared memory, so vertex fetches of them see the new data");
+ REXCVAR_DEFINE_BOOL(ao2dc_memexport_early_submit, false, "GPU/D3D12",
+                     "AO2DC: submit recorded GPU work right after a draw whose memexport result "
+                     "is read back, instead of when the guest waits for it");
+@@ -3109,6 +3123,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+     // Invalidate textures in memexported memory and watch for changes.
+     if (!memexport_ranges_.empty()) {
+       for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
++        if (REXCVAR_GET(ao2dc_memexport_unscales)) {
++          texture_cache_->MarkRangeAsNotScaledResolved(memexport_range.base_address_dwords << 2,
++                                                       memexport_range.size_bytes);
++        }
+         shared_memory_->RangeWrittenByGpu(memexport_range.base_address_dwords << 2,
+                                           memexport_range.size_bytes);
+       }
+@@ -3476,8 +3494,8 @@ thread_local Ao2dcSsaoTarget ao2dc_ssao_target_;
+ }  // namespace
+ 
+ static void Ao2dcSuppressSsao(RegisterFile& regs, memory::Memory& memory,
+-                              SharedMemory& shared_memory, uint32_t written_address,
+-                              uint32_t written_length) {
++                              SharedMemory& shared_memory, TextureCache& texture_cache,
++                              uint32_t written_address, uint32_t written_length) {
+   if (!REXCVAR_GET(ao2dc_disable_ssao) || !written_length) {
+     return;
+   }
+@@ -3504,6 +3522,9 @@ static void Ao2dcSuppressSsao(RegisterFile& regs, memory::Memory& memory,
+     return;
+   }
+   std::memset(host, 0xFF, written_length);
++  // With resolution scaling the resolve also filled the scaled copy; drop it, or textures over
++  // this memory keep switching between the scaled AO and this 1x one every frame.
++  texture_cache.MarkRangeAsNotScaledResolved(written_address, written_length);
+   shared_memory.MemoryInvalidationCallback(written_address, written_length, true);
+   static bool logged = false;
+   if (!logged) {
+@@ -3692,7 +3713,7 @@ bool D3D12CommandProcessor::IssueCopy() {
+     uint32_t written_address = 0, written_length = 0;
+     bool resolved = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
+                                                   written_address, written_length);
+-    Ao2dcSuppressSsao(*register_file_, *memory_, *shared_memory_, written_address,
++    Ao2dcSuppressSsao(*register_file_, *memory_, *shared_memory_, *texture_cache_, written_address,
+                       written_length);
+     Ao2dcLogSmallResolve(*register_file_, written_address, written_length);
+     Ao2dcTilesFullRange(*register_file_, *memory_, *shared_memory_, written_address,
+@@ -3714,7 +3735,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+                                      written_length)) {
+     return false;
+   }
+-  Ao2dcSuppressSsao(*register_file_, *memory_, *shared_memory_, written_address, written_length);
++  Ao2dcSuppressSsao(*register_file_, *memory_, *shared_memory_, *texture_cache_, written_address,
++                    written_length);
+   Ao2dcLogSmallResolve(*register_file_, written_address, written_length);
+   // The readback below writes a delayed copy into the same memory; apply the tile override
+   // after it (IssueCopy).
+@@ -3779,8 +3801,10 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+     reg::RB_COPY_DEST_INFO copy_dest_info = register_file_->Get<reg::RB_COPY_DEST_INFO>();
+     const FormatInfo* format_info = FormatInfo::Get(uint32_t(copy_dest_info.copy_dest_format));
+     uint32_t bits_per_pixel = format_info->bits_per_pixel;
++    // AO2DC: 128 bpp (k_32_32_32_32_FLOAT) is the particle vertex data; without it the readback
++    // silently skipped and the particles drew from stale memory at resolution scale > 1.
+     if (bits_per_pixel != 8 && bits_per_pixel != 16 && bits_per_pixel != 32 &&
+-        bits_per_pixel != 64) {
++        bits_per_pixel != 64 && bits_per_pixel != 128) {
+       return true;
+     }
+ 
+@@ -3872,6 +3896,24 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+                                    (constants.scale_x > 1 || constants.scale_y > 1))
+                                       ? 1u
+                                       : 0u;
++    // AO2DC: the game's 40x22 per-tile min/max depth (k_32_32_FLOAT, x = min, y = max) is read by
++    // the CPU to pick particle tiles. One sample of each scaled block covers only part of the
++    // tile, so take the min and max over the whole block.
++    constants.combine = 0;
++    if (REXCVAR_GET(ao2dc_readback_min_max_tiles) &&
++        copy_dest_info.copy_dest_format == xenos::ColorFormat::k_32_32_FLOAT) {
++      if (copy_dest_info.copy_dest_endian == xenos::Endian128::kNone) {
++        constants.combine = 1;
++      } else if (copy_dest_info.copy_dest_endian == xenos::Endian128::k8in32) {
++        constants.combine = 2;
++      }
++    }
++    // The 40x22 per-tile flags next to it (k_8_8_8_8, each channel 0 or 1): set if any sample is.
++    if (REXCVAR_GET(ao2dc_readback_or_tile_flags) &&
++        copy_dest_info.copy_dest_format == xenos::ColorFormat::k_8_8_8_8 &&
++        register_file_->Get<reg::RB_COPY_DEST_PITCH>().copy_dest_height <= 64) {
++      constants.combine = 3;
++    }
+     deferred_command_list_.D3DSetComputeRoot32BitConstants(
+         UINT(ResolveDownscaleRootParameter::kConstants), sizeof(constants) / sizeof(uint32_t),
+         &constants, 0);
+@@ -3887,6 +3929,18 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+     SubmitBarriers();
+     deferred_command_list_.D3DCopyBufferRegion(rb.buffers[write_index], 0,
+                                                resolve_downscale_buffer_.Get(), 0, written_length);
++    // AO2DC: a scaled resolve writes only the scaled buffer, yet marks the unscaled range valid,
++    // so vertex fetches (the particle data, vfetch 94) read whatever was there before - stale
++    // texture blocks, which drew smoke as NaN/huge values (black and white patches at 2x). Put
++    // the 1x result there too, as an unscaled resolve would.
++    if (REXCVAR_GET(ao2dc_readback_fill_shared_memory) &&
++        shared_memory_->RequestRange(written_address, written_length)) {
++      shared_memory_->UseAsCopyDestination();
++      SubmitBarriers();
++      deferred_command_list_.D3DCopyBufferRegion(shared_memory_->GetBuffer(), written_address,
++                                                 resolve_downscale_buffer_.Get(), 0,
++                                                 written_length);
++    }
+     PushTransitionBarrier(resolve_downscale_buffer_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+     texture_cache_->TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index 620e04c..30468e6 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -332,6 +332,18 @@ void TextureCache::BeginFrame() {
+   ResetTextureBindings();
+ }
+ 
++void TextureCache::MarkRangeAsNotScaledResolved(uint32_t start_unscaled,
++                                                uint32_t length_unscaled) {
++  if (!IsDrawResolutionScaled() || !length_unscaled) {
++    return;
++  }
++  start_unscaled &= 0x1FFFFFFF;
++  length_unscaled = std::min(length_unscaled, 0x20000000 - start_unscaled);
++  auto global_lock = global_critical_region_.Acquire();
++  ScaledResolveGlobalWatchCallback(global_lock, start_unscaled,
++                                   start_unscaled + length_unscaled - 1, false);
++}
++
+ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled) {
+   if (length_unscaled == 0) {
+     return;
+@@ -815,7 +827,10 @@ void TextureCache::DestroyAllTextures(bool from_destructor) {
+ 
+ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+   // Check if the texture is a scaled resolve texture.
+-  if (IsDrawResolutionScaled() && key.tiled && IsScaledResolveSupportedForFormat(key)) {
++  // AO2DC: 3D textures built from resolves (the particle lighting volume) are read with 3D tiling,
++  // which the scaled resolve buffer does not hold; load them from the 1x copy in guest memory.
++  if (IsDrawResolutionScaled() && key.tiled && key.dimension != xenos::DataDimension::k3D &&
++      IsScaledResolveSupportedForFormat(key)) {
+     texture_util::TextureGuestLayout scaled_resolve_guest_layout = key.GetGuestLayout();
+     if ((scaled_resolve_guest_layout.base.level_data_extent_bytes &&
+          IsRangeScaledResolved(key.base_page << 12,
+diff --git a/src/graphics/shaders/bytecode/d3d12_5_1/resolve_downscale_cs.h b/src/graphics/shaders/bytecode/d3d12_5_1/resolve_downscale_cs.h
+index da071c5..a8768d7 100644
+--- a/src/graphics/shaders/bytecode/d3d12_5_1/resolve_downscale_cs.h
++++ b/src/graphics/shaders/bytecode/d3d12_5_1/resolve_downscale_cs.h
+@@ -1,6 +1,31 @@
+ #if 0
+ //
+-// Generated by Microsoft (R) D3D Shader Disassembler
++// Generated by Microsoft (R) HLSL Shader Compiler 10.1
++//
++//
++// Buffer Definitions: 
++//
++// cbuffer XeResolveDownscaleConstants
++// {
++//
++//   uint xe_downscale_scale_x;         // Offset:    0 Size:     4
++//   uint xe_downscale_scale_y;         // Offset:    4 Size:     4
++//   uint xe_downscale_pixel_size_log2; // Offset:    8 Size:     4
++//   uint xe_downscale_tile_count;      // Offset:   12 Size:     4
++//   uint xe_downscale_half_pixel_offset;// Offset:   16 Size:     4
++//   uint xe_downscale_combine;         // Offset:   20 Size:     4
++//
++// }
++//
++//
++// Resource Bindings:
++//
++// Name                                 Type  Format         Dim      ID      HLSL Bind  Count
++// ------------------------------ ---------- ------- ----------- ------- -------------- ------
++// xe_resolve_source                 texture    byte         r/o      T0             t0      1 
++// xe_resolve_dest                       UAV    byte         r/w      U0             u0      1 
++// XeResolveDownscaleConstants       cbuffer      NA          NA     CB0            cb0      1 
++//
+ //
+ //
+ // Input signature:
+@@ -15,213 +40,993 @@
+ // -------------------- ----- ------ -------- -------- ------- ------
+ // no Output
+ cs_5_1
+-dcl_globalFlags refactoringAllowed | allResourcesBound
++dcl_globalFlags refactoringAllowed
+ dcl_constantbuffer CB0[0:0][2], immediateIndexed, space=0
+ dcl_resource_raw T0[0:0], space=0
+ dcl_uav_raw U0[0:0], space=0
+ dcl_input vThreadGroupID.x
+ dcl_input vThreadIDInGroup.xy
+-dcl_temps 2
++dcl_temps 4
+ dcl_tgsm_structured g0, 4, 1024
+ dcl_thread_group 32, 32, 1
+ uge r0.x, vThreadGroupID.x, CB0[0][0].w
+ if_nz r0.x
+-  ret
+-endif
++  ret 
++endif 
+ imad r0.x, vThreadIDInGroup.y, l(32), vThreadIDInGroup.x
+ ishl r0.yz, l(0, 1, 1024, 0), CB0[0][0].zzzz
+ imul null, r0.w, CB0[0][0].y, CB0[0][0].x
++imul null, r1.x, r0.w, r0.z
+ ine r1.y, CB0[0][1].x, l(0)
+ ult r1.z, l(1), r0.w
+ and r1.y, r1.z, r1.y
+ if_nz r1.y
+   ushr r1.yz, CB0[0][0].xxyx, l(0, 1, 1, 0)
+   imad r1.y, r1.z, CB0[0][0].x, r1.y
+-else
++else 
+   mov r1.y, l(0)
+-endif
+-imul null, r1.xz, r0.wwyw, r0.zzxz
+-imul null, r0.w, r0.w, r1.z
+-imad r0.w, vThreadGroupID.x, r1.x, r0.w
+-imad r0.y, r1.y, r0.y, r0.w
+-ult r0.w, CB0[0][0].z, l(2)
+-if_nz r0.w
++endif 
++imul null, r1.x, r1.x, vThreadGroupID.x
++imul null, r1.z, r0.y, r0.x
++imad r1.w, r1.z, r0.w, r1.x
++imad r0.y, r1.y, r0.y, r1.w
++ult r1.y, CB0[0][0].z, l(2)
++if_nz r1.y
+   if_z CB0[0][0].z
+-    and r0.w, r0.y, l(-4)
+-    ld_raw r0.w, r0.w, T0[0].xxxx
+-    bfi r1.xw, l(2, 0, 0, 2), l(3, 0, 0, 3), r0.yyyx, l(0, 0, 0, 0)
+-    ushr r0.w, r0.w, r1.x
+-    ushr r1.x, r0.x, l(2)
++    and r1.y, r0.y, l(-4)
++    ld_raw r1.y, r1.y, T0[0].xxxx
++    bfi r1.zw, l(0, 0, 2, 2), l(0, 0, 3, 3), r0.yyyx, l(0, 0, 0, 0)
++    ushr r1.y, r1.y, r1.z
++    ushr r2.x, r0.x, l(2)
+     and r1.z, r0.x, l(3)
+-    bfi r0.w, l(8), r1.w, r0.w, l(0)
++    bfi r1.y, l(8), r1.w, r1.y, l(0)
+     if_z r1.z
+-      store_structured g0.x, r1.x, l(0), r0.w
+-    endif
++      store_structured g0.x, r2.x, l(0), r1.y
++    endif 
+     sync_g_t
+     if_nz r1.z
+-      mov r1.y, l(0)
+-      atomic_or g0, r1.xyxx, r0.w
+-    endif
++      mov r2.y, l(0)
++      atomic_or g0, r2.xyxx, r1.y
++    endif 
+     sync_g_t
+     if_z r1.z
+-      and r0.w, r0.x, l(1020)
+-      imad r0.w, vThreadGroupID.x, l(1024), r0.w
+-      ld_structured r1.x, r1.x, l(0), g0.xxxx
+-      store_raw U0[0].x, r0.w, r1.x
+-    endif
+-  else
+-    and r0.w, r0.y, l(-4)
+-    ld_raw r0.w, r0.w, T0[0].xxxx
+-    ishl r1.x, r0.y, l(3)
+-    and r1.x, r1.x, l(16)
+-    ushr r0.w, r0.w, r1.x
+-    ushr r1.x, r0.x, l(1)
++      and r1.y, r0.x, l(1020)
++      imad r1.y, vThreadGroupID.x, l(1024), r1.y
++      ld_structured r1.z, r2.x, l(0), g0.xxxx
++      store_raw U0[0].x, r1.y, r1.z
++    endif 
++  else 
++    and r1.y, r0.y, l(-4)
++    ld_raw r1.y, r1.y, T0[0].xxxx
++    ishl r1.z, r0.y, l(3)
++    and r1.z, r1.z, l(16)
++    ushr r1.y, r1.y, r1.z
++    ushr r2.x, r0.x, l(1)
+     and r1.z, r0.x, l(1)
+     bfi r0.x, l(1), l(4), r0.x, l(0)
+-    bfi r0.x, l(16), r0.x, r0.w, l(0)
++    bfi r0.x, l(16), r0.x, r1.y, l(0)
+     if_z r1.z
+-      store_structured g0.x, r1.x, l(0), r0.x
+-    endif
++      store_structured g0.x, r2.x, l(0), r0.x
++    endif 
+     sync_g_t
+     if_nz r1.z
+-      mov r1.y, l(0)
+-      atomic_or g0, r1.xyxx, r0.x
+-    endif
++      mov r2.y, l(0)
++      atomic_or g0, r2.xyxx, r0.x
++    endif 
+     sync_g_t
+     if_z r1.z
+-      ishl r0.x, r1.x, l(2)
++      ishl r0.x, r2.x, l(2)
+       imad r0.x, vThreadGroupID.x, l(2048), r0.x
+-      ld_structured r0.w, r1.x, l(0), g0.xxxx
+-      store_raw U0[0].x, r0.x, r0.w
+-    endif
+-  endif
+-else
++      ld_structured r1.y, r2.x, l(0), g0.xxxx
++      store_raw U0[0].x, r0.x, r1.y
++    endif 
++  endif 
++else 
+   imad r0.z, vThreadGroupID.x, r0.z, r1.z
+-  ieq r0.x, CB0[0][0].z, l(2)
++  ult r0.x, CB0[0][0].z, l(3)
+   if_nz r0.x
+-    ld_raw r0.x, r0.y, T0[0].xxxx
+-    store_raw U0[0].x, r0.z, r0.x
+-  else
++    ieq r0.x, CB0[0][1].y, l(3)
++    if_nz r0.x
++      ishl r1.y, vThreadIDInGroup.x, l(2)
++      imad r1.y, vThreadIDInGroup.y, l(128), r1.y
++      imad r1.y, r1.y, r0.w, r1.x
++      mov r1.zw, l(0,0,0,0)
++      loop 
++        uge r2.x, r1.w, r0.w
++        breakc_nz r2.x
++        ishl r2.x, r1.w, l(2)
++        iadd r2.x, r1.y, r2.x
++        ld_raw r2.x, r2.x, T0[0].xxxx
++        and r3.xyzw, r1.zzzz, l(255, 0x0000ff00, 0x00ff0000, 0xff000000)
++        and r2.xyzw, r2.xxxx, l(255, 0x0000ff00, 0x00ff0000, 0xff000000)
++        umax r2.xyzw, r2.xyzw, r3.xyzw
++        iadd r2.x, r2.y, r2.x
++        iadd r2.x, r2.z, r2.x
++        iadd r1.z, r2.w, r2.x
++        iadd r1.w, r1.w, l(1)
++      endloop 
++      store_raw U0[0].x, r0.z, r1.z
++    endif 
++    if_z r0.x
++      ld_raw r0.x, r0.y, T0[0].xxxx
++      store_raw U0[0].x, r0.z, r0.x
++    endif 
++  else 
+     ieq r0.x, CB0[0][0].z, l(3)
+     if_nz r0.x
+-      ld_raw r0.xy, r0.y, T0[0].xyxx
+-      store_raw U0[0].xy, r0.z, r0.xyxx
+-    endif
+-  endif
+-endif
+-ret
+-// Approximately 0 instruction slots used
++      if_nz CB0[0][1].y
++        ieq r0.x, CB0[0][1].y, l(2)
++        ishl r1.y, vThreadIDInGroup.x, l(3)
++        imad r1.y, vThreadIDInGroup.y, l(256), r1.y
++        imad r1.x, r1.y, r0.w, r1.x
++        mov r1.yzw, l(0,99999996802856924650656260769173209088.000000,-99999996802856924650656260769173209088.000000,0)
++        loop 
++          uge r2.x, r1.w, r0.w
++          breakc_nz r2.x
++          ishl r2.x, r1.w, l(3)
++          iadd r2.x, r1.x, r2.x
++          ld_raw r2.xy, r2.x, T0[0].xyxx
++          if_nz r0.x
++            ushr r3.xyzw, r2.xxyy, l(24, 8, 24, 8)
++            and r2.zw, r3.yyyw, l(0, 0, 0x0000ff00, 0x0000ff00)
++            iadd r2.zw, r2.zzzw, r3.xxxz
++            ishl r3.xy, r2.xyxx, l(8, 8, 0, 0)
++            and r3.xy, r3.xyxx, l(0x00ff0000, 0x00ff0000, 0, 0)
++            iadd r2.zw, r2.zzzw, r3.xxxy
++            bfi r2.xy, l(8, 8, 0, 0), l(24, 24, 0, 0), r2.xyxx, r2.zwzz
++          endif 
++          min r1.y, r1.y, r2.x
++          max r1.z, r1.z, r2.y
++          iadd r1.w, r1.w, l(1)
++        endloop 
++        if_nz r0.x
++          ushr r2.xyzw, r1.yyzz, l(24, 8, 24, 8)
++          and r0.xw, r2.yyyw, l(0x0000ff00, 0, 0, 0x0000ff00)
++          iadd r0.xw, r0.xxxw, r2.xxxz
++          ishl r1.xw, r1.yyyz, l(8, 0, 0, 8)
++          and r1.xw, r1.xxxw, l(0x00ff0000, 0, 0, 0x00ff0000)
++          iadd r0.xw, r0.xxxw, r1.xxxw
++          bfi r1.yz, l(0, 8, 8, 0), l(0, 24, 24, 0), r1.yyzy, r0.xxwx
++        endif 
++        store_raw U0[0].xy, r0.z, r1.yzyy
++      endif 
++      if_z CB0[0][1].y
++        ld_raw r0.xw, r0.y, T0[0].xxxy
++        store_raw U0[0].xy, r0.z, r0.xwxx
++      endif 
++    else 
++      ieq r0.x, CB0[0][0].z, l(4)
++      if_nz r0.x
++        ld_raw r1.xyzw, r0.y, T0[0].xyzw
++        store_raw U0[0].xyzw, r0.z, r1.xyzw
++      endif 
++    endif 
++  endif 
++endif 
++ret 
++// Approximately 155 instruction slots used
+ #endif
+ 
+-const BYTE resolve_downscale_cs[] = {
+-    68,  88,  66, 67, 235, 139, 102, 94, 189, 150, 220, 235, 94,  229, 59, 205, 74,  78,  159, 167,
+-    1,   0,   0,  0,  164, 8,   0,   0,  3,   0,   0,   0,   44,  0,   0,  0,   60,  0,   0,   0,
+-    76,  0,   0,  0,  73,  83,  71,  78, 8,   0,   0,   0,   0,   0,   0,  0,   8,   0,   0,   0,
+-    79,  83,  71, 78, 8,   0,   0,   0,  0,   0,   0,   0,   8,   0,   0,  0,   83,  72,  69,  88,
+-    80,  8,   0,  0,  81,  0,   5,   0,  20,  2,   0,   0,   106, 8,   8,  1,   89,  0,   0,   7,
+-    70,  142, 48, 0,  0,   0,   0,   0,  0,   0,   0,   0,   0,   0,   0,  0,   2,   0,   0,   0,
+-    0,   0,   0,  0,  161, 0,   0,   6,  70,  126, 48,  0,   0,   0,   0,  0,   0,   0,   0,   0,
+-    0,   0,   0,  0,  0,   0,   0,   0,  157, 0,   0,   6,   70,  238, 49, 0,   0,   0,   0,   0,
+-    0,   0,   0,  0,  0,   0,   0,   0,  0,   0,   0,   0,   95,  0,   0,  2,   18,  16,  2,   0,
+-    95,  0,   0,  2,  50,  32,  2,   0,  104, 0,   0,   2,   2,   0,   0,  0,   160, 0,   0,   5,
+-    0,   240, 17, 0,  0,   0,   0,   0,  4,   0,   0,   0,   0,   4,   0,  0,   155, 0,   0,   4,
+-    32,  0,   0,  0,  32,  0,   0,   0,  1,   0,   0,   0,   80,  0,   0,  8,   18,  0,   16,  0,
+-    0,   0,   0,  0,  10,  16,  2,   0,  58,  128, 48,  0,   0,   0,   0,  0,   0,   0,   0,   0,
+-    0,   0,   0,  0,  31,  0,   4,   3,  10,  0,   16,  0,   0,   0,   0,  0,   62,  0,   0,   1,
+-    21,  0,   0,  1,  35,  0,   0,   7,  18,  0,   16,  0,   0,   0,   0,  0,   26,  32,  2,   0,
+-    1,   64,  0,  0,  32,  0,   0,   0,  10,  32,  2,   0,   41,  0,   0,  12,  98,  0,   16,  0,
+-    0,   0,   0,  0,  2,   64,  0,   0,  0,   0,   0,   0,   1,   0,   0,  0,   0,   4,   0,   0,
+-    0,   0,   0,  0,  166, 138, 48,  0,  0,   0,   0,   0,   0,   0,   0,  0,   0,   0,   0,   0,
+-    38,  0,   0,  12, 0,   208, 0,   0,  130, 0,   16,  0,   0,   0,   0,  0,   26,  128, 48,  0,
+-    0,   0,   0,  0,  0,   0,   0,   0,  0,   0,   0,   0,   10,  128, 48, 0,   0,   0,   0,   0,
+-    0,   0,   0,  0,  0,   0,   0,   0,  39,  0,   0,   9,   34,  0,   16, 0,   1,   0,   0,   0,
+-    10,  128, 48, 0,  0,   0,   0,   0,  0,   0,   0,   0,   1,   0,   0,  0,   1,   64,  0,   0,
+-    0,   0,   0,  0,  79,  0,   0,   7,  66,  0,   16,  0,   1,   0,   0,  0,   1,   64,  0,   0,
+-    1,   0,   0,  0,  58,  0,   16,  0,  0,   0,   0,   0,   1,   0,   0,  7,   34,  0,   16,  0,
+-    1,   0,   0,  0,  42,  0,   16,  0,  1,   0,   0,   0,   26,  0,   16, 0,   1,   0,   0,   0,
+-    31,  0,   4,  3,  26,  0,   16,  0,  1,   0,   0,   0,   85,  0,   0,  12,  98,  0,   16,  0,
+-    1,   0,   0,  0,  6,   129, 48,  0,  0,   0,   0,   0,   0,   0,   0,  0,   0,   0,   0,   0,
+-    2,   64,  0,  0,  0,   0,   0,   0,  1,   0,   0,   0,   1,   0,   0,  0,   0,   0,   0,   0,
+-    35,  0,   0,  11, 34,  0,   16,  0,  1,   0,   0,   0,   42,  0,   16, 0,   1,   0,   0,   0,
+-    10,  128, 48, 0,  0,   0,   0,   0,  0,   0,   0,   0,   0,   0,   0,  0,   26,  0,   16,  0,
+-    1,   0,   0,  0,  18,  0,   0,   1,  54,  0,   0,   5,   34,  0,   16, 0,   1,   0,   0,   0,
+-    1,   64,  0,  0,  0,   0,   0,   0,  21,  0,   0,   1,   38,  0,   0,  8,   0,   208, 0,   0,
+-    82,  0,   16, 0,  1,   0,   0,   0,  246, 13,  16,  0,   0,   0,   0,  0,   166, 8,   16,  0,
+-    0,   0,   0,  0,  38,  0,   0,   8,  0,   208, 0,   0,   130, 0,   16, 0,   0,   0,   0,   0,
+-    58,  0,   16, 0,  0,   0,   0,   0,  42,  0,   16,  0,   1,   0,   0,  0,   35,  0,   0,   8,
+-    130, 0,   16, 0,  0,   0,   0,   0,  10,  16,  2,   0,   10,  0,   16, 0,   1,   0,   0,   0,
+-    58,  0,   16, 0,  0,   0,   0,   0,  35,  0,   0,   9,   34,  0,   16, 0,   0,   0,   0,   0,
+-    26,  0,   16, 0,  1,   0,   0,   0,  26,  0,   16,  0,   0,   0,   0,  0,   58,  0,   16,  0,
+-    0,   0,   0,  0,  79,  0,   0,   9,  130, 0,   16,  0,   0,   0,   0,  0,   42,  128, 48,  0,
+-    0,   0,   0,  0,  0,   0,   0,   0,  0,   0,   0,   0,   1,   64,  0,  0,   2,   0,   0,   0,
+-    31,  0,   4,  3,  58,  0,   16,  0,  0,   0,   0,   0,   31,  0,   0,  5,   42,  128, 48,  0,
+-    0,   0,   0,  0,  0,   0,   0,   0,  0,   0,   0,   0,   1,   0,   0,  7,   130, 0,   16,  0,
+-    0,   0,   0,  0,  26,  0,   16,  0,  0,   0,   0,   0,   1,   64,  0,  0,   252, 255, 255, 255,
+-    165, 0,   0,  8,  130, 0,   16,  0,  0,   0,   0,   0,   58,  0,   16, 0,   0,   0,   0,   0,
+-    6,   112, 32, 0,  0,   0,   0,   0,  0,   0,   0,   0,   140, 0,   0,  20,  146, 0,   16,  0,
+-    1,   0,   0,  0,  2,   64,  0,   0,  2,   0,   0,   0,   0,   0,   0,  0,   0,   0,   0,   0,
+-    2,   0,   0,  0,  2,   64,  0,   0,  3,   0,   0,   0,   0,   0,   0,  0,   0,   0,   0,   0,
+-    3,   0,   0,  0,  86,  1,   16,  0,  0,   0,   0,   0,   2,   64,  0,  0,   0,   0,   0,   0,
+-    0,   0,   0,  0,  0,   0,   0,   0,  0,   0,   0,   0,   85,  0,   0,  7,   130, 0,   16,  0,
+-    0,   0,   0,  0,  58,  0,   16,  0,  0,   0,   0,   0,   10,  0,   16, 0,   1,   0,   0,   0,
+-    85,  0,   0,  7,  18,  0,   16,  0,  1,   0,   0,   0,   10,  0,   16, 0,   0,   0,   0,   0,
+-    1,   64,  0,  0,  2,   0,   0,   0,  1,   0,   0,   7,   66,  0,   16, 0,   1,   0,   0,   0,
+-    10,  0,   16, 0,  0,   0,   0,   0,  1,   64,  0,   0,   3,   0,   0,  0,   140, 0,   0,   11,
+-    130, 0,   16, 0,  0,   0,   0,   0,  1,   64,  0,   0,   8,   0,   0,  0,   58,  0,   16,  0,
+-    1,   0,   0,  0,  58,  0,   16,  0,  0,   0,   0,   0,   1,   64,  0,  0,   0,   0,   0,   0,
+-    31,  0,   0,  3,  42,  0,   16,  0,  1,   0,   0,   0,   168, 0,   0,  9,   18,  240, 17,  0,
+-    0,   0,   0,  0,  10,  0,   16,  0,  1,   0,   0,   0,   1,   64,  0,  0,   0,   0,   0,   0,
+-    58,  0,   16, 0,  0,   0,   0,   0,  21,  0,   0,   1,   190, 24,  0,  1,   31,  0,   4,   3,
+-    42,  0,   16, 0,  1,   0,   0,   0,  54,  0,   0,   5,   34,  0,   16, 0,   1,   0,   0,   0,
+-    1,   64,  0,  0,  0,   0,   0,   0,  170, 0,   0,   7,   0,   240, 17, 0,   0,   0,   0,   0,
+-    70,  0,   16, 0,  1,   0,   0,   0,  58,  0,   16,  0,   0,   0,   0,  0,   21,  0,   0,   1,
+-    190, 24,  0,  1,  31,  0,   0,   3,  42,  0,   16,  0,   1,   0,   0,  0,   1,   0,   0,   7,
+-    130, 0,   16, 0,  0,   0,   0,   0,  10,  0,   16,  0,   0,   0,   0,  0,   1,   64,  0,   0,
+-    252, 3,   0,  0,  35,  0,   0,   8,  130, 0,   16,  0,   0,   0,   0,  0,   10,  16,  2,   0,
+-    1,   64,  0,  0,  0,   4,   0,   0,  58,  0,   16,  0,   0,   0,   0,  0,   167, 0,   0,   9,
+-    18,  0,   16, 0,  1,   0,   0,   0,  10,  0,   16,  0,   1,   0,   0,  0,   1,   64,  0,   0,
+-    0,   0,   0,  0,  6,   240, 17,  0,  0,   0,   0,   0,   166, 0,   0,  8,   18,  224, 33,  0,
+-    0,   0,   0,  0,  0,   0,   0,   0,  58,  0,   16,  0,   0,   0,   0,  0,   10,  0,   16,  0,
+-    1,   0,   0,  0,  21,  0,   0,   1,  18,  0,   0,   1,   1,   0,   0,  7,   130, 0,   16,  0,
+-    0,   0,   0,  0,  26,  0,   16,  0,  0,   0,   0,   0,   1,   64,  0,  0,   252, 255, 255, 255,
+-    165, 0,   0,  8,  130, 0,   16,  0,  0,   0,   0,   0,   58,  0,   16, 0,   0,   0,   0,   0,
+-    6,   112, 32, 0,  0,   0,   0,   0,  0,   0,   0,   0,   41,  0,   0,  7,   18,  0,   16,  0,
+-    1,   0,   0,  0,  26,  0,   16,  0,  0,   0,   0,   0,   1,   64,  0,  0,   3,   0,   0,   0,
+-    1,   0,   0,  7,  18,  0,   16,  0,  1,   0,   0,   0,   10,  0,   16, 0,   1,   0,   0,   0,
+-    1,   64,  0,  0,  16,  0,   0,   0,  85,  0,   0,   7,   130, 0,   16, 0,   0,   0,   0,   0,
+-    58,  0,   16, 0,  0,   0,   0,   0,  10,  0,   16,  0,   1,   0,   0,  0,   85,  0,   0,   7,
+-    18,  0,   16, 0,  1,   0,   0,   0,  10,  0,   16,  0,   0,   0,   0,  0,   1,   64,  0,   0,
+-    1,   0,   0,  0,  1,   0,   0,   7,  66,  0,   16,  0,   1,   0,   0,  0,   10,  0,   16,  0,
+-    0,   0,   0,  0,  1,   64,  0,   0,  1,   0,   0,   0,   140, 0,   0,  11,  18,  0,   16,  0,
+-    0,   0,   0,  0,  1,   64,  0,   0,  1,   0,   0,   0,   1,   64,  0,  0,   4,   0,   0,   0,
+-    10,  0,   16, 0,  0,   0,   0,   0,  1,   64,  0,   0,   0,   0,   0,  0,   140, 0,   0,   11,
+-    18,  0,   16, 0,  0,   0,   0,   0,  1,   64,  0,   0,   16,  0,   0,  0,   10,  0,   16,  0,
+-    0,   0,   0,  0,  58,  0,   16,  0,  0,   0,   0,   0,   1,   64,  0,  0,   0,   0,   0,   0,
+-    31,  0,   0,  3,  42,  0,   16,  0,  1,   0,   0,   0,   168, 0,   0,  9,   18,  240, 17,  0,
+-    0,   0,   0,  0,  10,  0,   16,  0,  1,   0,   0,   0,   1,   64,  0,  0,   0,   0,   0,   0,
+-    10,  0,   16, 0,  0,   0,   0,   0,  21,  0,   0,   1,   190, 24,  0,  1,   31,  0,   4,   3,
+-    42,  0,   16, 0,  1,   0,   0,   0,  54,  0,   0,   5,   34,  0,   16, 0,   1,   0,   0,   0,
+-    1,   64,  0,  0,  0,   0,   0,   0,  170, 0,   0,   7,   0,   240, 17, 0,   0,   0,   0,   0,
+-    70,  0,   16, 0,  1,   0,   0,   0,  10,  0,   16,  0,   0,   0,   0,  0,   21,  0,   0,   1,
+-    190, 24,  0,  1,  31,  0,   0,   3,  42,  0,   16,  0,   1,   0,   0,  0,   41,  0,   0,   7,
+-    18,  0,   16, 0,  0,   0,   0,   0,  10,  0,   16,  0,   1,   0,   0,  0,   1,   64,  0,   0,
+-    2,   0,   0,  0,  35,  0,   0,   8,  18,  0,   16,  0,   0,   0,   0,  0,   10,  16,  2,   0,
+-    1,   64,  0,  0,  0,   8,   0,   0,  10,  0,   16,  0,   0,   0,   0,  0,   167, 0,   0,   9,
+-    130, 0,   16, 0,  0,   0,   0,   0,  10,  0,   16,  0,   1,   0,   0,  0,   1,   64,  0,   0,
+-    0,   0,   0,  0,  6,   240, 17,  0,  0,   0,   0,   0,   166, 0,   0,  8,   18,  224, 33,  0,
+-    0,   0,   0,  0,  0,   0,   0,   0,  10,  0,   16,  0,   0,   0,   0,  0,   58,  0,   16,  0,
+-    0,   0,   0,  0,  21,  0,   0,   1,  21,  0,   0,   1,   18,  0,   0,  1,   35,  0,   0,   8,
+-    66,  0,   16, 0,  0,   0,   0,   0,  10,  16,  2,   0,   42,  0,   16, 0,   0,   0,   0,   0,
+-    42,  0,   16, 0,  1,   0,   0,   0,  32,  0,   0,   9,   18,  0,   16, 0,   0,   0,   0,   0,
+-    42,  128, 48, 0,  0,   0,   0,   0,  0,   0,   0,   0,   0,   0,   0,  0,   1,   64,  0,   0,
+-    2,   0,   0,  0,  31,  0,   4,   3,  10,  0,   16,  0,   0,   0,   0,  0,   165, 0,   0,   8,
+-    18,  0,   16, 0,  0,   0,   0,   0,  26,  0,   16,  0,   0,   0,   0,  0,   6,   112, 32,  0,
+-    0,   0,   0,  0,  0,   0,   0,   0,  166, 0,   0,   8,   18,  224, 33, 0,   0,   0,   0,   0,
+-    0,   0,   0,  0,  42,  0,   16,  0,  0,   0,   0,   0,   10,  0,   16, 0,   0,   0,   0,   0,
+-    18,  0,   0,  1,  32,  0,   0,   9,  18,  0,   16,  0,   0,   0,   0,  0,   42,  128, 48,  0,
+-    0,   0,   0,  0,  0,   0,   0,   0,  0,   0,   0,   0,   1,   64,  0,  0,   3,   0,   0,   0,
+-    31,  0,   4,  3,  10,  0,   16,  0,  0,   0,   0,   0,   165, 0,   0,  8,   50,  0,   16,  0,
+-    0,   0,   0,  0,  26,  0,   16,  0,  0,   0,   0,   0,   70,  112, 32, 0,   0,   0,   0,   0,
+-    0,   0,   0,  0,  166, 0,   0,   8,  50,  224, 33,  0,   0,   0,   0,  0,   0,   0,   0,   0,
+-    42,  0,   16, 0,  0,   0,   0,   0,  70,  0,   16,  0,   0,   0,   0,  0,   21,  0,   0,   1,
+-    21,  0,   0,  1,  21,  0,   0,   1,  62,  0,   0,   1};
++const BYTE resolve_downscale_cs[] =
++{
++     68,  88,  66,  67, 149,  25, 
++    227, 188, 183, 194, 224,  35, 
++      4,  54,  26,  57, 228,  20, 
++    178,  53,   1,   0,   0,   0, 
++     52,  19,   0,   0,   5,   0, 
++      0,   0,  52,   0,   0,   0, 
++     32,   3,   0,   0,  48,   3, 
++      0,   0,  64,   3,   0,   0, 
++    152,  18,   0,   0,  82,  68, 
++     69,  70, 228,   2,   0,   0, 
++      1,   0,   0,   0, 244,   0, 
++      0,   0,   3,   0,   0,   0, 
++     60,   0,   0,   0,   1,   5, 
++     83,  67,   0,   5,   0,   0, 
++    186,   2,   0,   0,  19,  19, 
++     68,  37,  60,   0,   0,   0, 
++     24,   0,   0,   0,  40,   0, 
++      0,   0,  40,   0,   0,   0, 
++     36,   0,   0,   0,  12,   0, 
++      0,   0,   0,   0,   0,   0, 
++    180,   0,   0,   0,   7,   0, 
++      0,   0,   6,   0,   0,   0, 
++      1,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 198,   0, 
++      0,   0,   8,   0,   0,   0, 
++      6,   0,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0, 214,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      1,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++    120, 101,  95, 114, 101, 115, 
++    111, 108, 118, 101,  95, 115, 
++    111, 117, 114,  99, 101,   0, 
++    120, 101,  95, 114, 101, 115, 
++    111, 108, 118, 101,  95, 100, 
++    101, 115, 116,   0,  88, 101, 
++     82, 101, 115, 111, 108, 118, 
++    101,  68, 111, 119, 110, 115, 
++     99,  97, 108, 101,  67, 111, 
++    110, 115, 116,  97, 110, 116, 
++    115,   0, 171, 171, 214,   0, 
++      0,   0,   6,   0,   0,   0, 
++     12,   1,   0,   0,  32,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 252,   1, 
++      0,   0,   0,   0,   0,   0, 
++      4,   0,   0,   0,   2,   0, 
++      0,   0,  24,   2,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0,  60,   2,   0,   0, 
++      4,   0,   0,   0,   4,   0, 
++      0,   0,   2,   0,   0,   0, 
++     24,   2,   0,   0,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++     81,   2,   0,   0,   8,   0, 
++      0,   0,   4,   0,   0,   0, 
++      2,   0,   0,   0,  24,   2, 
++      0,   0,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 110,   2, 
++      0,   0,  12,   0,   0,   0, 
++      4,   0,   0,   0,   2,   0, 
++      0,   0,  24,   2,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 134,   2,   0,   0, 
++     16,   0,   0,   0,   4,   0, 
++      0,   0,   2,   0,   0,   0, 
++     24,   2,   0,   0,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    165,   2,   0,   0,  20,   0, 
++      0,   0,   4,   0,   0,   0, 
++      2,   0,   0,   0,  24,   2, 
++      0,   0,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 120, 101, 
++     95, 100, 111, 119, 110, 115, 
++     99,  97, 108, 101,  95, 115, 
++     99,  97, 108, 101,  95, 120, 
++      0, 100, 119, 111, 114, 100, 
++      0, 171,   0,   0,  19,   0, 
++      1,   0,   1,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  17,   2, 
++      0,   0, 120, 101,  95, 100, 
++    111, 119, 110, 115,  99,  97, 
++    108, 101,  95, 115,  99,  97, 
++    108, 101,  95, 121,   0, 120, 
++    101,  95, 100, 111, 119, 110, 
++    115,  99,  97, 108, 101,  95, 
++    112, 105, 120, 101, 108,  95, 
++    115, 105, 122, 101,  95, 108, 
++    111, 103,  50,   0, 120, 101, 
++     95, 100, 111, 119, 110, 115, 
++     99,  97, 108, 101,  95, 116, 
++    105, 108, 101,  95,  99, 111, 
++    117, 110, 116,   0, 120, 101, 
++     95, 100, 111, 119, 110, 115, 
++     99,  97, 108, 101,  95, 104, 
++     97, 108, 102,  95, 112, 105, 
++    120, 101, 108,  95, 111, 102, 
++    102, 115, 101, 116,   0, 120, 
++    101,  95, 100, 111, 119, 110, 
++    115,  99,  97, 108, 101,  95, 
++     99, 111, 109,  98, 105, 110, 
++    101,   0,  77, 105,  99, 114, 
++    111, 115, 111, 102, 116,  32, 
++     40,  82,  41,  32,  72,  76, 
++     83,  76,  32,  83, 104,  97, 
++    100, 101, 114,  32,  67, 111, 
++    109, 112, 105, 108, 101, 114, 
++     32,  49,  48,  46,  49,   0, 
++    171, 171,  73,  83,  71,  78, 
++      8,   0,   0,   0,   0,   0, 
++      0,   0,   8,   0,   0,   0, 
++     79,  83,  71,  78,   8,   0, 
++      0,   0,   0,   0,   0,   0, 
++      8,   0,   0,   0,  83,  72, 
++     69,  88,  80,  15,   0,   0, 
++     81,   0,   5,   0, 212,   3, 
++      0,   0, 106,   8,   0,   1, 
++     89,   0,   0,   7,  70, 142, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   2,   0,   0,   0, 
++      0,   0,   0,   0, 161,   0, 
++      0,   6,  70, 126,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 157,   0, 
++      0,   6,  70, 238,  49,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  95,   0, 
++      0,   2,  18,  16,   2,   0, 
++     95,   0,   0,   2,  50,  32, 
++      2,   0, 104,   0,   0,   2, 
++      4,   0,   0,   0, 160,   0, 
++      0,   5,   0, 240,  17,   0, 
++      0,   0,   0,   0,   4,   0, 
++      0,   0,   0,   4,   0,   0, 
++    155,   0,   0,   4,  32,   0, 
++      0,   0,  32,   0,   0,   0, 
++      1,   0,   0,   0,  80,   0, 
++      0,   8,  18,   0,  16,   0, 
++      0,   0,   0,   0,  10,  16, 
++      2,   0,  58, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     31,   0,   4,   3,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     62,   0,   0,   1,  21,   0, 
++      0,   1,  35,   0,   0,   7, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  26,  32,   2,   0, 
++      1,  64,   0,   0,  32,   0, 
++      0,   0,  10,  32,   2,   0, 
++     41,   0,   0,  12,  98,   0, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      0,   4,   0,   0,   0,   0, 
++      0,   0, 166, 138,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     38,   0,   0,  12,   0, 208, 
++      0,   0, 130,   0,  16,   0, 
++      0,   0,   0,   0,  26, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  10, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     38,   0,   0,   8,   0, 208, 
++      0,   0,  18,   0,  16,   0, 
++      1,   0,   0,   0,  58,   0, 
++     16,   0,   0,   0,   0,   0, 
++     42,   0,  16,   0,   0,   0, 
++      0,   0,  39,   0,   0,   9, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,  10, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,   0,  79,   0,   0,   7, 
++     66,   0,  16,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      1,   0,   0,   0,  58,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,   0,   0,   7,  34,   0, 
++     16,   0,   1,   0,   0,   0, 
++     42,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,  31,   0, 
++      4,   3,  26,   0,  16,   0, 
++      1,   0,   0,   0,  85,   0, 
++      0,  12,  98,   0,  16,   0, 
++      1,   0,   0,   0,   6, 129, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,   1,   0,   0,   0, 
++      0,   0,   0,   0,  35,   0, 
++      0,  11,  34,   0,  16,   0, 
++      1,   0,   0,   0,  42,   0, 
++     16,   0,   1,   0,   0,   0, 
++     10, 128,  48,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++     18,   0,   0,   1,  54,   0, 
++      0,   5,  34,   0,  16,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   0,   0,   0,   0, 
++     21,   0,   0,   1,  38,   0, 
++      0,   7,   0, 208,   0,   0, 
++     18,   0,  16,   0,   1,   0, 
++      0,   0,  10,   0,  16,   0, 
++      1,   0,   0,   0,  10,  16, 
++      2,   0,  38,   0,   0,   8, 
++      0, 208,   0,   0,  66,   0, 
++     16,   0,   1,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,  10,   0,  16,   0, 
++      0,   0,   0,   0,  35,   0, 
++      0,   9, 130,   0,  16,   0, 
++      1,   0,   0,   0,  42,   0, 
++     16,   0,   1,   0,   0,   0, 
++     58,   0,  16,   0,   0,   0, 
++      0,   0,  10,   0,  16,   0, 
++      1,   0,   0,   0,  35,   0, 
++      0,   9,  34,   0,  16,   0, 
++      0,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,  58,   0,  16,   0, 
++      1,   0,   0,   0,  79,   0, 
++      0,   9,  34,   0,  16,   0, 
++      1,   0,   0,   0,  42, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      2,   0,   0,   0,  31,   0, 
++      4,   3,  26,   0,  16,   0, 
++      1,   0,   0,   0,  31,   0, 
++      0,   5,  42, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   7,  34,   0, 
++     16,   0,   1,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++    252, 255, 255, 255, 165,   0, 
++      0,   8,  34,   0,  16,   0, 
++      1,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++      6, 112,  32,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++    140,   0,   0,  20, 194,   0, 
++     16,   0,   1,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      2,   0,   0,   0,   2,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   3,   0,   0,   0, 
++      3,   0,   0,   0,  86,   1, 
++     16,   0,   0,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  85,   0,   0,   7, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,  42,   0, 
++     16,   0,   1,   0,   0,   0, 
++     85,   0,   0,   7,  18,   0, 
++     16,   0,   2,   0,   0,   0, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      2,   0,   0,   0,   1,   0, 
++      0,   7,  66,   0,  16,   0, 
++      1,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   3,   0, 
++      0,   0, 140,   0,   0,  11, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      8,   0,   0,   0,  58,   0, 
++     16,   0,   1,   0,   0,   0, 
++     26,   0,  16,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0,   0,   0,  31,   0, 
++      0,   3,  42,   0,  16,   0, 
++      1,   0,   0,   0, 168,   0, 
++      0,   9,  18, 240,  17,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   2,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,  21,   0, 
++      0,   1, 190,  24,   0,   1, 
++     31,   0,   4,   3,  42,   0, 
++     16,   0,   1,   0,   0,   0, 
++     54,   0,   0,   5,  34,   0, 
++     16,   0,   2,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,   0, 170,   0,   0,   7, 
++      0, 240,  17,   0,   0,   0, 
++      0,   0,  70,   0,  16,   0, 
++      2,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++     21,   0,   0,   1, 190,  24, 
++      0,   1,  31,   0,   0,   3, 
++     42,   0,  16,   0,   1,   0, 
++      0,   0,   1,   0,   0,   7, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,  10,   0,  16,   0, 
++      0,   0,   0,   0,   1,  64, 
++      0,   0, 252,   3,   0,   0, 
++     35,   0,   0,   8,  34,   0, 
++     16,   0,   1,   0,   0,   0, 
++     10,  16,   2,   0,   1,  64, 
++      0,   0,   0,   4,   0,   0, 
++     26,   0,  16,   0,   1,   0, 
++      0,   0, 167,   0,   0,   9, 
++     66,   0,  16,   0,   1,   0, 
++      0,   0,  10,   0,  16,   0, 
++      2,   0,   0,   0,   1,  64, 
++      0,   0,   0,   0,   0,   0, 
++      6, 240,  17,   0,   0,   0, 
++      0,   0, 166,   0,   0,   8, 
++     18, 224,  33,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     26,   0,  16,   0,   1,   0, 
++      0,   0,  42,   0,  16,   0, 
++      1,   0,   0,   0,  21,   0, 
++      0,   1,  18,   0,   0,   1, 
++      1,   0,   0,   7,  34,   0, 
++     16,   0,   1,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++    252, 255, 255, 255, 165,   0, 
++      0,   8,  34,   0,  16,   0, 
++      1,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++      6, 112,  32,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     41,   0,   0,   7,  66,   0, 
++     16,   0,   1,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      3,   0,   0,   0,   1,   0, 
++      0,   7,  66,   0,  16,   0, 
++      1,   0,   0,   0,  42,   0, 
++     16,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,  16,   0, 
++      0,   0,  85,   0,   0,   7, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,  42,   0, 
++     16,   0,   1,   0,   0,   0, 
++     85,   0,   0,   7,  18,   0, 
++     16,   0,   2,   0,   0,   0, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      1,   0,   0,   0,   1,   0, 
++      0,   7,  66,   0,  16,   0, 
++      1,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   1,   0, 
++      0,   0, 140,   0,   0,  11, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   4,   0,   0,   0, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0,   0,   0, 140,   0, 
++      0,  11,  18,   0,  16,   0, 
++      0,   0,   0,   0,   1,  64, 
++      0,   0,  16,   0,   0,   0, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   0,   0,   0,   0, 
++     31,   0,   0,   3,  42,   0, 
++     16,   0,   1,   0,   0,   0, 
++    168,   0,   0,   9,  18, 240, 
++     17,   0,   0,   0,   0,   0, 
++     10,   0,  16,   0,   2,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     21,   0,   0,   1, 190,  24, 
++      0,   1,  31,   0,   4,   3, 
++     42,   0,  16,   0,   1,   0, 
++      0,   0,  54,   0,   0,   5, 
++     34,   0,  16,   0,   2,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0,   0,   0, 170,   0, 
++      0,   7,   0, 240,  17,   0, 
++      0,   0,   0,   0,  70,   0, 
++     16,   0,   2,   0,   0,   0, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,  21,   0,   0,   1, 
++    190,  24,   0,   1,  31,   0, 
++      0,   3,  42,   0,  16,   0, 
++      1,   0,   0,   0,  41,   0, 
++      0,   7,  18,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   2,   0,   0,   0, 
++      1,  64,   0,   0,   2,   0, 
++      0,   0,  35,   0,   0,   8, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  10,  16,   2,   0, 
++      1,  64,   0,   0,   0,   8, 
++      0,   0,  10,   0,  16,   0, 
++      0,   0,   0,   0, 167,   0, 
++      0,   9,  34,   0,  16,   0, 
++      1,   0,   0,   0,  10,   0, 
++     16,   0,   2,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,   0,   6, 240,  17,   0, 
++      0,   0,   0,   0, 166,   0, 
++      0,   8,  18, 224,  33,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  10,   0,  16,   0, 
++      0,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++     21,   0,   0,   1,  21,   0, 
++      0,   1,  18,   0,   0,   1, 
++     35,   0,   0,   8,  66,   0, 
++     16,   0,   0,   0,   0,   0, 
++     10,  16,   2,   0,  42,   0, 
++     16,   0,   0,   0,   0,   0, 
++     42,   0,  16,   0,   1,   0, 
++      0,   0,  79,   0,   0,   9, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  42, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   3,   0, 
++      0,   0,  31,   0,   4,   3, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,  32,   0,   0,   9, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  26, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   3,   0, 
++      0,   0,  31,   0,   4,   3, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,  41,   0,   0,   6, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,  10,  32,   2,   0, 
++      1,  64,   0,   0,   2,   0, 
++      0,   0,  35,   0,   0,   8, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,  26,  32,   2,   0, 
++      1,  64,   0,   0, 128,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,  35,   0, 
++      0,   9,  34,   0,  16,   0, 
++      1,   0,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++     58,   0,  16,   0,   0,   0, 
++      0,   0,  10,   0,  16,   0, 
++      1,   0,   0,   0,  54,   0, 
++      0,   8, 194,   0,  16,   0, 
++      1,   0,   0,   0,   2,  64, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     48,   0,   0,   1,  80,   0, 
++      0,   7,  18,   0,  16,   0, 
++      2,   0,   0,   0,  58,   0, 
++     16,   0,   1,   0,   0,   0, 
++     58,   0,  16,   0,   0,   0, 
++      0,   0,   3,   0,   4,   3, 
++     10,   0,  16,   0,   2,   0, 
++      0,   0,  41,   0,   0,   7, 
++     18,   0,  16,   0,   2,   0, 
++      0,   0,  58,   0,  16,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   2,   0,   0,   0, 
++     30,   0,   0,   7,  18,   0, 
++     16,   0,   2,   0,   0,   0, 
++     26,   0,  16,   0,   1,   0, 
++      0,   0,  10,   0,  16,   0, 
++      2,   0,   0,   0, 165,   0, 
++      0,   8,  18,   0,  16,   0, 
++      2,   0,   0,   0,  10,   0, 
++     16,   0,   2,   0,   0,   0, 
++      6, 112,  32,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,  10, 242,   0, 
++     16,   0,   3,   0,   0,   0, 
++    166,  10,  16,   0,   1,   0, 
++      0,   0,   2,  64,   0,   0, 
++    255,   0,   0,   0,   0, 255, 
++      0,   0,   0,   0, 255,   0, 
++      0,   0,   0, 255,   1,   0, 
++      0,  10, 242,   0,  16,   0, 
++      2,   0,   0,   0,   6,   0, 
++     16,   0,   2,   0,   0,   0, 
++      2,  64,   0,   0, 255,   0, 
++      0,   0,   0, 255,   0,   0, 
++      0,   0, 255,   0,   0,   0, 
++      0, 255,  83,   0,   0,   7, 
++    242,   0,  16,   0,   2,   0, 
++      0,   0,  70,  14,  16,   0, 
++      2,   0,   0,   0,  70,  14, 
++     16,   0,   3,   0,   0,   0, 
++     30,   0,   0,   7,  18,   0, 
++     16,   0,   2,   0,   0,   0, 
++     26,   0,  16,   0,   2,   0, 
++      0,   0,  10,   0,  16,   0, 
++      2,   0,   0,   0,  30,   0, 
++      0,   7,  18,   0,  16,   0, 
++      2,   0,   0,   0,  42,   0, 
++     16,   0,   2,   0,   0,   0, 
++     10,   0,  16,   0,   2,   0, 
++      0,   0,  30,   0,   0,   7, 
++     66,   0,  16,   0,   1,   0, 
++      0,   0,  58,   0,  16,   0, 
++      2,   0,   0,   0,  10,   0, 
++     16,   0,   2,   0,   0,   0, 
++     30,   0,   0,   7, 130,   0, 
++     16,   0,   1,   0,   0,   0, 
++     58,   0,  16,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      1,   0,   0,   0,  22,   0, 
++      0,   1, 166,   0,   0,   8, 
++     18, 224,  33,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     42,   0,  16,   0,   0,   0, 
++      0,   0,  42,   0,  16,   0, 
++      1,   0,   0,   0,  21,   0, 
++      0,   1,  31,   0,   0,   3, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0, 165,   0,   0,   8, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      0,   0,   0,   0,   6, 112, 
++     32,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 166,   0, 
++      0,   8,  18, 224,  33,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  42,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     21,   0,   0,   1,  18,   0, 
++      0,   1,  32,   0,   0,   9, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  42, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   3,   0, 
++      0,   0,  31,   0,   4,   3, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,  31,   0,   4,   5, 
++     26, 128,  48,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,  32,   0, 
++      0,   9,  18,   0,  16,   0, 
++      0,   0,   0,   0,  26, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      2,   0,   0,   0,  41,   0, 
++      0,   6,  34,   0,  16,   0, 
++      1,   0,   0,   0,  10,  32, 
++      2,   0,   1,  64,   0,   0, 
++      3,   0,   0,   0,  35,   0, 
++      0,   8,  34,   0,  16,   0, 
++      1,   0,   0,   0,  26,  32, 
++      2,   0,   1,  64,   0,   0, 
++      0,   1,   0,   0,  26,   0, 
++     16,   0,   1,   0,   0,   0, 
++     35,   0,   0,   9,  18,   0, 
++     16,   0,   1,   0,   0,   0, 
++     26,   0,  16,   0,   1,   0, 
++      0,   0,  58,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++     16,   0,   1,   0,   0,   0, 
++     54,   0,   0,   8, 226,   0, 
++     16,   0,   1,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++      0,   0, 153, 118, 150, 126, 
++    153, 118, 150, 254,   0,   0, 
++      0,   0,  48,   0,   0,   1, 
++     80,   0,   0,   7,  18,   0, 
++     16,   0,   2,   0,   0,   0, 
++     58,   0,  16,   0,   1,   0, 
++      0,   0,  58,   0,  16,   0, 
++      0,   0,   0,   0,   3,   0, 
++      4,   3,  10,   0,  16,   0, 
++      2,   0,   0,   0,  41,   0, 
++      0,   7,  18,   0,  16,   0, 
++      2,   0,   0,   0,  58,   0, 
++     16,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   3,   0, 
++      0,   0,  30,   0,   0,   7, 
++     18,   0,  16,   0,   2,   0, 
++      0,   0,  10,   0,  16,   0, 
++      1,   0,   0,   0,  10,   0, 
++     16,   0,   2,   0,   0,   0, 
++    165,   0,   0,   8,  50,   0, 
++     16,   0,   2,   0,   0,   0, 
++     10,   0,  16,   0,   2,   0, 
++      0,   0,  70, 112,  32,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  31,   0,   4,   3, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,  85,   0,   0,  10, 
++    242,   0,  16,   0,   3,   0, 
++      0,   0,   6,   5,  16,   0, 
++      2,   0,   0,   0,   2,  64, 
++      0,   0,  24,   0,   0,   0, 
++      8,   0,   0,   0,  24,   0, 
++      0,   0,   8,   0,   0,   0, 
++      1,   0,   0,  10, 194,   0, 
++     16,   0,   2,   0,   0,   0, 
++     86,  13,  16,   0,   3,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0, 255,   0,   0, 
++      0, 255,   0,   0,  30,   0, 
++      0,   7, 194,   0,  16,   0, 
++      2,   0,   0,   0, 166,  14, 
++     16,   0,   2,   0,   0,   0, 
++      6,   8,  16,   0,   3,   0, 
++      0,   0,  41,   0,   0,  10, 
++     50,   0,  16,   0,   3,   0, 
++      0,   0,  70,   0,  16,   0, 
++      2,   0,   0,   0,   2,  64, 
++      0,   0,   8,   0,   0,   0, 
++      8,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,  10,  50,   0, 
++     16,   0,   3,   0,   0,   0, 
++     70,   0,  16,   0,   3,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0, 255,   0,   0,   0, 
++    255,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  30,   0, 
++      0,   7, 194,   0,  16,   0, 
++      2,   0,   0,   0, 166,  14, 
++     16,   0,   2,   0,   0,   0, 
++      6,   4,  16,   0,   3,   0, 
++      0,   0, 140,   0,   0,  17, 
++     50,   0,  16,   0,   2,   0, 
++      0,   0,   2,  64,   0,   0, 
++      8,   0,   0,   0,   8,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   2,  64, 
++      0,   0,  24,   0,   0,   0, 
++     24,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     70,   0,  16,   0,   2,   0, 
++      0,   0, 230,  10,  16,   0, 
++      2,   0,   0,   0,  21,   0, 
++      0,   1,  51,   0,   0,   7, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,  10,   0, 
++     16,   0,   2,   0,   0,   0, 
++     52,   0,   0,   7,  66,   0, 
++     16,   0,   1,   0,   0,   0, 
++     42,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      2,   0,   0,   0,  30,   0, 
++      0,   7, 130,   0,  16,   0, 
++      1,   0,   0,   0,  58,   0, 
++     16,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   1,   0, 
++      0,   0,  22,   0,   0,   1, 
++     31,   0,   4,   3,  10,   0, 
++     16,   0,   0,   0,   0,   0, 
++     85,   0,   0,  10, 242,   0, 
++     16,   0,   2,   0,   0,   0, 
++     86,  10,  16,   0,   1,   0, 
++      0,   0,   2,  64,   0,   0, 
++     24,   0,   0,   0,   8,   0, 
++      0,   0,  24,   0,   0,   0, 
++      8,   0,   0,   0,   1,   0, 
++      0,  10, 146,   0,  16,   0, 
++      0,   0,   0,   0,  86,  13, 
++     16,   0,   2,   0,   0,   0, 
++      2,  64,   0,   0,   0, 255, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0, 255, 
++      0,   0,  30,   0,   0,   7, 
++    146,   0,  16,   0,   0,   0, 
++      0,   0,   6,  12,  16,   0, 
++      0,   0,   0,   0,   6,   8, 
++     16,   0,   2,   0,   0,   0, 
++     41,   0,   0,  10, 146,   0, 
++     16,   0,   1,   0,   0,   0, 
++     86,   9,  16,   0,   1,   0, 
++      0,   0,   2,  64,   0,   0, 
++      8,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      8,   0,   0,   0,   1,   0, 
++      0,  10, 146,   0,  16,   0, 
++      1,   0,   0,   0,   6,  12, 
++     16,   0,   1,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++    255,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++    255,   0,  30,   0,   0,   7, 
++    146,   0,  16,   0,   0,   0, 
++      0,   0,   6,  12,  16,   0, 
++      0,   0,   0,   0,   6,  12, 
++     16,   0,   1,   0,   0,   0, 
++    140,   0,   0,  17,  98,   0, 
++     16,   0,   1,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++      0,   0,   8,   0,   0,   0, 
++      8,   0,   0,   0,   0,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,   0,  24,   0, 
++      0,   0,  24,   0,   0,   0, 
++      0,   0,   0,   0,  86,   6, 
++     16,   0,   1,   0,   0,   0, 
++      6,   3,  16,   0,   0,   0, 
++      0,   0,  21,   0,   0,   1, 
++    166,   0,   0,   8,  50, 224, 
++     33,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  42,   0, 
++     16,   0,   0,   0,   0,   0, 
++    150,   5,  16,   0,   1,   0, 
++      0,   0,  21,   0,   0,   1, 
++     31,   0,   0,   5,  26, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0, 165,   0,   0,   8, 
++    146,   0,  16,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      0,   0,   0,   0,   6, 116, 
++     32,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 166,   0, 
++      0,   8,  50, 224,  33,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  42,   0,  16,   0, 
++      0,   0,   0,   0, 198,   0, 
++     16,   0,   0,   0,   0,   0, 
++     21,   0,   0,   1,  18,   0, 
++      0,   1,  32,   0,   0,   9, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  42, 128,  48,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,  64,   0,   0,   4,   0, 
++      0,   0,  31,   0,   4,   3, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0, 165,   0,   0,   8, 
++    242,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      0,   0,   0,   0,  70, 126, 
++     32,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 166,   0, 
++      0,   8, 242, 224,  33,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  42,   0,  16,   0, 
++      0,   0,   0,   0,  70,  14, 
++     16,   0,   1,   0,   0,   0, 
++     21,   0,   0,   1,  21,   0, 
++      0,   1,  21,   0,   0,   1, 
++     21,   0,   0,   1,  62,   0, 
++      0,   1,  83,  84,  65,  84, 
++    148,   0,   0,   0, 155,   0, 
++      0,   0,   4,   0,   0,   0, 
++      0,   0,   0,   0,   2,   0, 
++      0,   0,   2,   0,   0,   0, 
++     40,   0,   0,   0,  27,   0, 
++      0,   0,  10,   0,   0,   0, 
++     18,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   7,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   5,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   4,   0,   0,   0, 
++      2,   0,   0,   0,   7,   0, 
++      0,   0
++};
+diff --git a/src/graphics/shaders/resolve_downscale.cs.hlsl b/src/graphics/shaders/resolve_downscale.cs.hlsl
+index 91c2f95..52cedad 100644
+--- a/src/graphics/shaders/resolve_downscale.cs.hlsl
++++ b/src/graphics/shaders/resolve_downscale.cs.hlsl
+@@ -19,7 +19,7 @@
+ cbuffer XeResolveDownscaleConstants : register(b0) {
+   uint xe_downscale_scale_x;         // 1 to kMaxDrawResolutionScaleAlongAxis
+   uint xe_downscale_scale_y;         // 1 to kMaxDrawResolutionScaleAlongAxis
+-  uint xe_downscale_pixel_size_log2; // 0=8bit, 1=16bit, 2=32bit, 3=64bit
++  uint xe_downscale_pixel_size_log2; // 0=8bit, 1=16bit, 2=32bit, 3=64bit, 4=128bit
+   uint xe_downscale_tile_count;      // Number of 32x32 tiles to process
+   // When non-zero, apply half-pixel offset correction by sampling from
+   // (scale/2, scale/2) within each scaled block instead of (0, 0).
+@@ -27,8 +27,16 @@ cbuffer XeResolveDownscaleConstants : register(b0) {
+   // games, which at Nx resolution scaling shifts rendered content by
+   // (N/2, N/2) host pixels.
+   uint xe_downscale_half_pixel_offset;
++  // AO2DC: combine the whole scaled block instead of picking one sample.
++  // 64 bpp: 1 = x min, y max (per-tile min/max depth); 2 = the same, 8-in-32 byte-swapped.
++  // 32 bpp: 3 = per-byte max (per-tile flags).
++  uint xe_downscale_combine;
+ };
+ 
++uint XeSwap8In32(uint v) {
++  return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
++}
++
+ ByteAddressBuffer xe_resolve_source : register(t0);
+ RWByteAddressBuffer xe_resolve_dest : register(u0);
+ 
+@@ -136,12 +144,49 @@ void main(uint3 xe_group_id : SV_GroupID,
+       break;
+     }
+     case 2: {  // 32-bit - direct copy
++      [branch] if (xe_downscale_combine == 3u) {
++        // Per-byte max over the whole block (8-bit flags: set if any sample is set).
++        uint block_offset = tile_index * tile_size_scaled + pixel_index * 4u * scale_xy;
++        uint result = 0u;
++        for (uint i = 0u; i < scale_xy; ++i) {
++          uint v = xe_resolve_source.Load(block_offset + i * 4u);
++          result = max(result & 0xFFu, v & 0xFFu) |
++                   (max(result & 0xFF00u, v & 0xFF00u)) |
++                   (max(result & 0xFF0000u, v & 0xFF0000u)) |
++                   (max(result & 0xFF000000u, v & 0xFF000000u));
++        }
++        xe_resolve_dest.Store(dst_offset, result);
++        break;
++      }
+       xe_resolve_dest.Store(dst_offset, xe_resolve_source.Load(src_offset));
+       break;
+     }
+     case 3: {  // 64-bit - direct copy
++      [branch] if (xe_downscale_combine != 0u) {
++        bool swap = xe_downscale_combine == 2u;
++        uint block_offset = tile_index * tile_size_scaled + pixel_index * 8u * scale_xy;
++        float2 result = float2(1.0e38, -1.0e38);
++        for (uint i = 0u; i < scale_xy; ++i) {
++          uint2 raw = xe_resolve_source.Load2(block_offset + i * 8u);
++          if (swap) {
++            raw = uint2(XeSwap8In32(raw.x), XeSwap8In32(raw.y));
++          }
++          result.x = min(result.x, asfloat(raw.x));
++          result.y = max(result.y, asfloat(raw.y));
++        }
++        uint2 out_raw = asuint(result);
++        if (swap) {
++          out_raw = uint2(XeSwap8In32(out_raw.x), XeSwap8In32(out_raw.y));
++        }
++        xe_resolve_dest.Store2(dst_offset, out_raw);
++        break;
++      }
+       xe_resolve_dest.Store2(dst_offset, xe_resolve_source.Load2(src_offset));
+       break;
+     }
++    case 4: {  // 128-bit (k_32_32_32_32_FLOAT, used by AO2DC for particle vertex data) - direct copy
++      xe_resolve_dest.Store4(dst_offset, xe_resolve_source.Load4(src_offset));
++      break;
++    }
+   }
+ }

@@ -35,6 +35,11 @@ struct SaveManagerHooks {
   // *overlapped when another snapshot is active; End(token) releases the gate for its owner only.
   std::function<uint64_t(std::chrono::milliseconds, bool* overlapped)> begin_snapshot;
   std::function<bool(uint64_t)> end_snapshot;
+  // Split-screen Player 2 (user index 1), null when the runtime is not up. player2 returns the xuid
+  // signed in there ("" = nobody: a guest whose progress is not saved).
+  std::function<std::string()> player2;
+  std::function<bool(const saves::LocalProfile&, std::string* error)> sign_in_player2;
+  std::function<void()> sign_out_player2;
   std::string shortcut_note;  // e.g. a key conflict found at startup
   std::string shortcut_key;   // current key of the F6 bind
 };
@@ -102,6 +107,7 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
     std::vector<saves::Pending> pending;
     std::vector<std::string> launch_lines;
     std::vector<std::string> profiles;
+    std::vector<saves::LocalProfile> local_profiles;
     std::string backups_root;
   };
 
@@ -196,23 +202,26 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
       auto pending = saves::ListPending(ctx.user_root);
       auto lines = saves::LastLaunchTaskLines(ctx.user_root);
       auto profiles = saves::ListProfiles(ctx.user_root);
+      auto local_profiles = saves::ListLocalProfiles(ctx.user_root);
       std::lock_guard lock(s->mutex);
       s->backups = std::move(backups);
       s->pending = std::move(pending);
       s->launch_lines = std::move(lines);
       s->profiles = std::move(profiles);
+      s->local_profiles = std::move(local_profiles);
       s->backups_root = ctx.backups_root.string();
       if (s->changes == seen)
         s->dirty = false;
     }).detach();
   }
 
-  void StartBackup() {
+  // `profile`: the xuid to back up, empty for every profile.
+  void StartBackup(const std::string& profile) {
     auto s = shared_;
     if (!TryBegin(s, "Backing up saved progress..."))
       return;
     const SaveManagerHooks hooks = hooks_;
-    RunWorker(s, [s, hooks] {
+    RunWorker(s, [s, hooks, profile] {
       saves::Context ctx = hooks.context();
       ctx.cancel = &g_save_runtime.stopping;
       saves::Result result;
@@ -221,7 +230,7 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
         SnapshotLease lease(hooks, std::chrono::milliseconds(3000));
         if (lease.held()) {
           // No save or profile package is open and none can open until the lease ends: a complete save.
-          result = saves::CreateBackup(ctx, "manual", "Save Manager (in game)");
+          result = saves::CreateBackup(ctx, "manual", "Save Manager (in game)", profile);
         } else if (lease.overlapped()) {
           overlapped = true;
         } else {
@@ -233,7 +242,7 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
       } else if (queue) {
         // The game kept a save package open (or the runtime is not up): do not copy files that may be
         // half written. Run the backup at the next launch, before the game starts.
-        const saves::Result q = saves::QueueBackup(ctx);
+        const saves::Result q = saves::QueueBackup(ctx, profile);
         SetStatus(s,
                   q.ok ? "QUEUED - the game was still writing saved data. The backup will run the next time "
                          "the game starts, before it opens any save file, and appear here as Complete only "
@@ -258,9 +267,27 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
     });
   }
 
-  void QueueRestore(const std::string& id) {
-    const saves::Result r = saves::QueueRestore(hooks_.context(), id);
+  void QueueRestore(const std::string& id, const std::string& profile) {
+    const saves::Result r = saves::QueueRestore(hooks_.context(), id, profile);
     SetStatus(shared_, r.message, r.ok);
+  }
+
+  void SignInPlayer2(const saves::LocalProfile& p) {
+    std::string error;
+    if (!hooks_.sign_in_player2)
+      SetStatus(shared_, "The game is not running; Player 2 can be signed in once it is.", false);
+    else if (hooks_.sign_in_player2(p, &error))
+      SetStatus(shared_, "Player 2 is signed in as " + p.name + ". Their progress is saved to that profile.", true);
+    else
+      SetStatus(shared_, "Player 2 was not signed in: " + error, false);
+  }
+
+  // "Name (XUID)" for a profile folder, or the xuid alone when it is not a registered profile.
+  static std::string ProfileLabel(const std::vector<saves::LocalProfile>& locals, const std::string& xuid) {
+    for (const saves::LocalProfile& p : locals)
+      if (p.xuid == xuid)
+        return p.name + " (" + xuid + ")";
+    return xuid;
   }
 
   // ---- drawing -----------------------------------------------------------------------------
@@ -345,10 +372,12 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
     std::vector<saves::BackupInfo> backups;
     std::vector<saves::Pending> pending;
     std::vector<std::string> launch_lines, profiles;
+    std::vector<saves::LocalProfile> locals;
     std::string status, root;
     bool status_ok, busy, dirty;
     {
       std::lock_guard lock(shared_->mutex);
+      locals = shared_->local_profiles;
       backups = shared_->backups;
       pending = shared_->pending;
       launch_lines = shared_->launch_lines;
@@ -388,11 +417,85 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
           "after a recovery backup of what you have now.");
       ImGui::Spacing();
 
+      // Split-screen Player 2: a local profile of their own, or a guest whose progress is not saved.
+      ImGui::TextColored(kOrange, "PLAYER 2 (SPLIT-SCREEN)");
+      ImGui::Separator();
+      const std::string p2 = hooks_.player2 ? hooks_.player2() : "";
+      if (p2.empty())
+        ImGui::TextColored(kTextDim, "Player 2 is not signed in: they play as a guest and their progress is not saved.");
+      else
+        ImGui::TextColored(kGood, "Player 2 is signed in as %s. Their progress is saved to that profile only.",
+                           ProfileLabel(locals, p2).c_str());
+      const saves::LocalProfile* p2_pick = nullptr;
+      for (const saves::LocalProfile& p : locals)
+        if (p.xuid == p2_choice_ && p.xuid != saves::kDefaultXuid)
+          p2_pick = &p;
+      ImGui::BeginDisabled(!p2.empty() || !hooks_.sign_in_player2);
+      ImGui::SetNextItemWidth(280.0f);
+      if (ImGui::BeginCombo("##p2profile", p2_pick ? ProfileLabel(locals, p2_pick->xuid).c_str() : "Choose a profile")) {
+        for (const saves::LocalProfile& p : locals)
+          if (p.xuid != saves::kDefaultXuid && ImGui::Selectable(ProfileLabel(locals, p.xuid).c_str(), p.xuid == p2_choice_))
+            p2_choice_ = p.xuid;
+        ImGui::EndCombo();
+      }
+      ImGui::SameLine();
+      ImGui::BeginDisabled(!p2_pick);
+      if (ImGui::Button("  Sign In as Player 2  "))
+        SignInPlayer2(*p2_pick);
+      ImGui::EndDisabled();
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      ImGui::BeginDisabled(p2.empty() || !hooks_.sign_out_player2);
+      if (ImGui::Button("  Sign Out Player 2  ")) {
+        hooks_.sign_out_player2();
+        SetStatus(shared_, "Player 2 is signed out (guest). Their saved progress stays in their profile.", true);
+      }
+      ImGui::EndDisabled();
+      ImGui::SetNextItemWidth(280.0f);
+      ImGui::InputTextWithHint("##newprofile", "New profile name (1-15 letters)", new_profile_, sizeof(new_profile_));
+      ImGui::SameLine();
+      if (ImGui::Button("  Create Profile  ")) {
+        saves::LocalProfile created;
+        const saves::Result r = saves::CreateLocalProfile(hooks_.context().user_root, new_profile_, &created);
+        if (r.ok) {
+          p2_choice_ = created.xuid;
+          new_profile_[0] = '\0';
+        }
+        SetStatus(shared_, r.message, r.ok);
+      }
+      ImGui::TextColored(kTextDim,
+                         "Sign Player 2 in before they join. To switch profiles, sign Player 2 out after they have "
+                         "left the game, then sign in the other profile. Player 1 always uses the profile User.");
+      ImGui::Spacing();
+
+      ImGui::TextColored(kOrange, "SAVED PROGRESS");
+      ImGui::Separator();
+      // Back Up and Restore apply to this profile only, or to every profile.
+      std::vector<std::string> scopes = profiles;
+      for (const saves::LocalProfile& p : locals)
+        if (std::find(scopes.begin(), scopes.end(), p.xuid) == scopes.end())
+          scopes.push_back(p.xuid);
+      ImGui::TextUnformatted("Profile:");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(320.0f);
+      if (ImGui::BeginCombo("##scope", scope_.empty() ? "All profiles" : ProfileLabel(locals, scope_).c_str())) {
+        if (ImGui::Selectable("All profiles", scope_.empty()))
+          scope_.clear();
+        for (const std::string& x : scopes)
+          if (ImGui::Selectable(ProfileLabel(locals, x).c_str(), scope_ == x))
+            scope_ = x;
+        ImGui::EndCombo();
+      }
+
       ImGui::BeginDisabled(busy);
       if (ImGui::Button("  Back Up Saved Progress  "))
-        StartBackup();
+        StartBackup(scope_);
       ImGui::SameLine();
-      const bool can_restore = selected_ >= 0 && selected_ < int(backups.size()) && backups[selected_].valid;
+      const bool in_scope = selected_ >= 0 && selected_ < int(backups.size()) &&
+                            (scope_.empty() || std::find(backups[selected_].profiles.begin(),
+                                                         backups[selected_].profiles.end(),
+                                                         scope_) != backups[selected_].profiles.end());
+      const bool can_restore = in_scope && backups[selected_].valid;
       ImGui::BeginDisabled(!can_restore);
       if (ImGui::Button("  Restore Backup...  "))
         open_confirm_ = true;
@@ -412,7 +515,8 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
       if (ImGui::Button("  Return to Game  "))
         close_requested_ = true;
       if (!can_restore)
-        ImGui::TextColored(kTextDim, "Select a complete backup in the list to restore it.");
+        ImGui::TextColored(kTextDim, scope_.empty() ? "Select a complete backup in the list to restore it."
+                                                    : "Select a complete backup that contains the chosen profile.");
 
       ImGui::Spacing();
       ImGui::TextColored(status_ok ? (busy ? kOrange : kGood) : kBad, "%s", status.c_str());
@@ -442,6 +546,8 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
           ImGui::PushID(1000 + pending_index++);
           ImGui::TableSetColumnIndex(0);
           ImGui::TextColored(kOrange, "%s", LocalTime(p.requested).c_str());
+          ImGui::TableSetColumnIndex(2);
+          ImGui::TextColored(kOrange, "%s", p.profile.empty() ? "All" : ProfileLabel(locals, p.profile).c_str());
           ImGui::TableSetColumnIndex(3);
           ImGui::TextColored(kOrange, "%s", p.action == "backup" ? "Queued backup" : "Queued restore");
           ImGui::TableSetColumnIndex(4);
@@ -465,7 +571,12 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
           ImGui::TableSetColumnIndex(1);
           ImGui::TextUnformatted(b.valid ? Size(b.bytes).c_str() : "-");
           ImGui::TableSetColumnIndex(2);
-          ImGui::TextUnformatted(b.profiles.empty() ? "-" : b.profiles[0].c_str());
+          {
+            std::string names;
+            for (const std::string& x : b.profiles)
+              names += (names.empty() ? "" : ", ") + ProfileLabel(locals, x);
+            ImGui::TextUnformatted(names.empty() ? "-" : names.c_str());
+          }
           ImGui::TableSetColumnIndex(3);
           ImGui::TextUnformatted(b.kind == "manual"    ? "Manual"
                                  : b.kind == "import"  ? "Imported"
@@ -499,15 +610,24 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
           const saves::BackupInfo& b = backups[selected_];
           ImGui::Text("Backup:   %s  (%s, %s, %zu files)", b.id.c_str(), LocalTime(b.created).c_str(),
                       Size(b.bytes).c_str(), b.file_count);
+          // Only the chosen profile is replaced; with "All profiles" every profile in the backup is.
+          const std::vector<std::string> targets = scope_.empty() ? b.profiles : std::vector<std::string>{scope_};
           std::string replaced;
-          for (const std::string& p : b.profiles)
-            replaced += (replaced.empty() ? "" : ", ") + p;
-          ImGui::Text("Profiles replaced by this backup:  %s", replaced.empty() ? "-" : replaced.c_str());
+          for (const std::string& p : targets)
+            replaced += (replaced.empty() ? "" : ", ") + ProfileLabel(locals, p);
+          ImGui::Text("Profiles replaced by this restore:  %s", replaced.empty() ? "-" : replaced.c_str());
+          if (!scope_.empty()) {
+            std::string others;
+            for (const std::string& p : profiles)
+              if (p != scope_) others += (others.empty() ? "" : ", ") + ProfileLabel(locals, p);
+            ImGui::TextColored(kGood, "Only %s is restored. The saves of every other profile stay unchanged%s%s.",
+                               replaced.c_str(), others.empty() ? "" : ": ", others.c_str());
+          }
           std::string current;
           for (const std::string& p : profiles)
-            current += (current.empty() ? "" : ", ") + p;
+            current += (current.empty() ? "" : ", ") + ProfileLabel(locals, p);
           ImGui::Text("Profiles with saved progress here now:  %s", current.empty() ? "(none)" : current.c_str());
-          for (const std::string& p : b.profiles) {
+          for (const std::string& p : targets) {
             if (std::find(profiles.begin(), profiles.end(), p) == profiles.end())
               ImGui::TextColored(kBad,
                                  "Warning: profile %s has no saved progress in this installation. It is restored under "
@@ -517,14 +637,15 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
           ImGui::Spacing();
           ImGui::PushTextWrapPos(560.0f);
           ImGui::TextWrapped(
-              "Your current saved progress for this profile will be replaced by this backup. A recovery "
+              "The current saved progress of %s will be replaced by this backup. A recovery "
               "backup of what you have now is created and verified first, and nothing is changed if that "
               "fails. The restore is applied the next time the game starts, before it opens any save "
-              "file - not now. Close the game and start it again to apply it.");
+              "file - not now. Close the game and start it again to apply it.",
+              replaced.empty() ? "the profiles above" : replaced.c_str());
           ImGui::PopTextWrapPos();
           ImGui::Spacing();
           if (ImGui::Button("  Queue restore  ")) {
-            QueueRestore(b.id);
+            QueueRestore(b.id, scope_);
             ImGui::CloseCurrentPopup();
             confirm_open_ = false;
           }
@@ -564,6 +685,9 @@ class SaveManagerDialog : public rex::ui::ImGuiDialog {
   std::shared_ptr<Shared> shared_;
   ImGuiConfigFlags previous_nav_flags_ = 0;
   int selected_ = -1;
+  std::string scope_;      // xuid Back Up / Restore apply to; empty = all profiles
+  std::string p2_choice_;  // profile chosen for Player 2
+  char new_profile_[16] = {};
   bool open_confirm_ = false;
   bool confirm_open_ = false;
   bool close_requested_ = false;

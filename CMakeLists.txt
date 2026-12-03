@@ -97,6 +97,19 @@ foreach(_ao2dc_sdk_dll rexruntime rexgpu-xenos rexglue)
     endif()
 endforeach()
 
+# rexruntime.dll imports the FidelityFX DLL (FSR builds), so it must sit beside rexglue.exe before
+# codegen runs, or codegen fails with 0xC0000135. FidelityFX puts it in <project>/bin through
+# per-configuration properties, which win over plain RUNTIME_OUTPUT_DIRECTORY. A PC with an AMD
+# driver hides the problem: the driver has a DLL of the same name in System32.
+foreach(_ao2dc_ffx_dll amd_fidelityfx_dx12 amd_fidelityfx_vk)
+    if(TARGET ${_ao2dc_ffx_dll})
+        foreach(_ao2dc_config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+            set_target_properties(${_ao2dc_ffx_dll} PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY_${_ao2dc_config} "${CMAKE_BINARY_DIR}")
+        endforeach()
+    endif()
+endforeach()
+
 # Sources
 set(AO2DC_SOURCES
     src/main.cpp
@@ -145,5 +158,6 @@ if(TARGET ao2dc_AO4_Main)
         src/main_hooks/ping_capture.cpp
         src/main_hooks/stale_bind_guard.cpp
         src/main_hooks/emitter_buffer_guard.cpp
+        src/main_hooks/customize_slot_guard.cpp
         src/main_hooks/fs_device_diag.cpp)
 endif()

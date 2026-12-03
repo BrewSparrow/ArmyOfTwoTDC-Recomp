@@ -31,6 +31,8 @@ namespace fs = std::filesystem;
 
 inline constexpr const char* kTitle = "454109AB";
 inline constexpr int kManifestVersion = 1;
+// Player 1's profile (the SDK's default local profile). Achievements belong to it.
+inline constexpr const char* kDefaultXuid = "B13EBABEBABEBABE";
 
 struct FileEntry {
   std::string rel;  // relative to the user data root, forward slashes
@@ -63,6 +65,7 @@ struct Pending {
   std::string action;  // backup | restore
   std::string backup;  // restore: backup folder name
   std::string requested;
+  std::string profile;  // xuid the item is limited to; empty = every profile
   fs::path file;
 };
 
@@ -87,13 +90,28 @@ fs::path DefaultBackupsRoot();
 // Profile folders (xuids) under user_root that hold saved progress for this title.
 std::vector<std::string> ListProfiles(const fs::path& user_root);
 
-// The scope under user_root as relative, forward-slash paths.
-std::vector<std::string> ScopeFiles(const fs::path& user_root);
+// Local profiles for split-screen. Player 1 is always the SDK's default profile (kDefaultXuid,
+// "User"); more profiles are listed in <user_root>/profiles.toml with their own offline xuid, so each
+// keeps its saves in its own <xuid> folder.
+struct LocalProfile {
+  std::string xuid;  // 16 upper-case hex digits
+  std::string name;  // 1-15 printable ASCII characters (the gamertag)
+};
+// Player 1's profile first, then the registered ones in file order.
+std::vector<LocalProfile> ListLocalProfiles(const fs::path& user_root);
+// Registers a new profile with a fresh random xuid (E0000A02Dxxxxxxx). The name must be unique.
+Result CreateLocalProfile(const fs::path& user_root, const std::string& name, LocalProfile* out);
+
+// The scope under user_root as relative, forward-slash paths. With `profile` (a xuid) only that
+// profile's files; the achievements file goes with Player 1's profile (kDefaultXuid).
+std::vector<std::string> ScopeFiles(const fs::path& user_root, const std::string& profile = "");
 
 // True when `rel` is a path a backup may contain (checked before anything is written or replaced).
 bool IsAllowedRelativePath(const std::string& rel);
 
-Result CreateBackup(const Context& ctx, const std::string& kind, const std::string& source_note);
+// `profile` empty: every profile; otherwise only that xuid (see ScopeFiles).
+Result CreateBackup(const Context& ctx, const std::string& kind, const std::string& source_note,
+                    const std::string& profile = "");
 
 // Copies the saved progress of an older installation (its project folder or its user folder) into
 // a new backup. The installation's own files are only read.
@@ -103,11 +121,13 @@ Result ImportFromInstallation(const Context& ctx, const fs::path& older);
 std::vector<BackupInfo> ListBackups(const fs::path& backups_root);
 
 // Restores a backup into ctx.user_root. Only call before the game has opened any save file.
-Result RestoreBackup(const Context& ctx, const std::string& backup_id);
+// With `profile`, only that profile's files are restored and only that profile is replaced; the
+// other profiles are not touched.
+Result RestoreBackup(const Context& ctx, const std::string& backup_id, const std::string& profile = "");
 
 // Work queued from the Save Manager, per installation (user_root\.ao2dc\pending).
-Result QueueBackup(const Context& ctx);
-Result QueueRestore(const Context& ctx, const std::string& backup_id);
+Result QueueBackup(const Context& ctx, const std::string& profile = "");
+Result QueueRestore(const Context& ctx, const std::string& backup_id, const std::string& profile = "");
 std::vector<Pending> ListPending(const fs::path& user_root);
 // Cancels a queued item (deletes its file).
 bool CancelPending(const Pending& pending);

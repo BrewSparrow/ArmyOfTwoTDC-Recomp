@@ -1,0 +1,341 @@
+diff --git a/include/rex/graphics/command_processor.h b/include/rex/graphics/command_processor.h
+index cf6c4a5..cd58358 100644
+--- a/include/rex/graphics/command_processor.h
++++ b/include/rex/graphics/command_processor.h
+@@ -169,6 +169,29 @@ class CommandProcessor {
+   // AO2DC: completes queued GPU writes to guest memory (memexport readback) before the command
+   // processor makes something guest-visible that may depend on them.
+   virtual void FlushGuestMemoryWrites() {}
++  // AO2DC: applies the GPU writes that have already completed without waiting; returns whether
++  // none are pending any more.
++  virtual bool PollGuestMemoryWrites() { return true; }
++  // AO2DC: memory writes of fence packets (EVENT_WRITE_SHD, MEM_WRITE) made while GPU writes were
++  // still pending. Like on the real GPU, they become visible only after the work before them, so
++  // the guest never sees a fence before the data it guards - without stalling the command
++  // processor at every fence. Command processor thread only.
++  struct DeferredGuestWrite {
++    uint32_t address;
++    uint32_t value;  // Already in guest byte order.
++  };
++  std::vector<DeferredGuestWrite> deferred_guest_writes_;
++  // Writes a fence value now, or queues it behind pending GPU writes.
++  void WriteGuestFenceValue(uint32_t address, uint32_t value);
++  // Writes a value now, or queues it behind already queued fence writes so the guest sees the
++  // command processor's writes in command order.
++  void WriteGuestMemoryOrdered(uint32_t address, uint32_t value);
++  // Before the command processor reads guest memory: performs the queued writes if one of them is
++  // to this address (waiting for the GPU work they follow).
++  void OrderGuestMemoryRead(uint32_t address);
++  // Performs the queued fence writes if no GPU writes are pending (after waiting for them if
++  // await is set).
++  void DrainDeferredGuestWrites(bool await);
+   virtual void PrepareForWait();
+   virtual void ReturnFromWait();
+ 
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+index a355883..cf84a22 100644
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -370,6 +370,7 @@ class D3D12CommandProcessor : public CommandProcessor {
+   bool QueueMemexportReadback(uint32_t total_size);
+   void ApplyMemexportReadbacks(bool await);
+   void FlushGuestMemoryWrites() override;
++  bool PollGuestMemoryWrites() override;
+   bool IssueDraw_MemexportReadbackFullPath(uint32_t total_size);
+   bool IssueDraw_MemexportReadbackFastPath(uint32_t total_size);
+ 
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 457ff92..dcb4728 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -434,6 +434,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+   bool QueueMemexportReadback(uint32_t total_size);
+   void ApplyMemexportReadbacks(bool await);
+   void FlushGuestMemoryWrites() override;
++  bool PollGuestMemoryWrites() override;
+ 
+   void SplitPendingBarrier();
+ 
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index 0faca4d..5d50f34 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -66,6 +66,10 @@ REXCVAR_DEFINE_BOOL(readback_memexport, true, "GPU",
+                     "coherency (can reduce correctness issues, but may add GPU/CPU sync cost)")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++REXCVAR_DEFINE_BOOL(ao2dc_defer_fence_writes, true, "GPU",
++                    "AO2DC: fence writes (EVENT_WRITE_SHD, MEM_WRITE) made while memexport results "
++                    "are pending wait in a queue until those results are delivered, instead of "
++                    "stalling the command processor until the GPU is idle at every fence");
+ REXCVAR_DEFINE_BOOL(ao2dc_memexport_fence_wait, true, "GPU",
+                     "AO2DC experiment: wait for queued memexport readbacks at guest fences "
+                     "(false = apply only what the GPU already finished; may break effects)");
+@@ -202,6 +206,10 @@ void CommandProcessor::SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect)
+   CallInThread([this, swap_post_effect]() { swap_post_effect_actual_ = swap_post_effect; });
+ }
+ 
++REXCVAR_DEFINE_BOOL(ao2dc_flush_memexport_when_idle, true, "GPU",
++                    "AO2DC: when the command processor runs out of commands, deliver pending "
++                    "memexport results to guest memory before waiting for more");
++
+ // AO2DC diagnostics: total microseconds the command processor thread has spent idle, waiting for
+ // the guest to submit more commands (read by the D3D12 plugin's frame trace).
+ static std::atomic<uint64_t> ao2dc_cp_idle_us{0};
+@@ -230,6 +238,16 @@ void CommandProcessor::WorkerThreadMain() {
+       const auto idle_start = std::chrono::steady_clock::now();
+       uint32_t loop_count = 0;
+       do {
++        // AO2DC: still idle after the spinning - the guest may be polling memory for results of
++        // memexporting draws or for a queued fence write; deliver them (waiting for the GPU) so it
++        // is not blocked until the next swap or wait packet. Not on every brief gap between
++        // command bursts, which would stall on the GPU many times per frame.
++        if (loop_count == 500) {
++          if (REXCVAR_GET(ao2dc_flush_memexport_when_idle)) {
++            FlushGuestMemoryWrites();
++          }
++          DrainDeferredGuestWrites(true);
++        }
+         // If we spin around too much, revert to a "low-power" state.
+         if (loop_count > 500) {
+           const int wait_time_ms = 5;
+@@ -382,7 +400,8 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+       // Enabled - write to address.
+       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
+       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
+-      memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
++      // AO2DC: in command order with queued fence writes (guest byte order).
++      WriteGuestMemoryOrdered(mem_addr, rex::byte_swap(value));
+     }
+   } else {
+     switch (index) {
+@@ -642,6 +661,59 @@ void CommandProcessor::WriteBackPrimaryReadPointer() {
+   }
+ }
+ 
++void CommandProcessor::WriteGuestFenceValue(uint32_t address, uint32_t value) {
++  if (REXCVAR_GET(ao2dc_defer_fence_writes)) {
++    if (!deferred_guest_writes_.empty() || !PollGuestMemoryWrites()) {
++      DrainDeferredGuestWrites(false);
++      if (!deferred_guest_writes_.empty() || !PollGuestMemoryWrites()) {
++        deferred_guest_writes_.push_back({address, value});
++        return;
++      }
++    }
++  } else if (REXCVAR_GET(ao2dc_memexport_fence_wait)) {
++    FlushGuestMemoryWrites();
++  }
++  // The merged GPU results (plain stores) must be visible before the fence.
++  std::atomic_thread_fence(std::memory_order_release);
++  memory::store(memory_->TranslatePhysical(address), value);
++}
++
++void CommandProcessor::WriteGuestMemoryOrdered(uint32_t address, uint32_t value) {
++  if (!deferred_guest_writes_.empty()) {
++    DrainDeferredGuestWrites(false);
++    if (!deferred_guest_writes_.empty()) {
++      deferred_guest_writes_.push_back({address, value});
++      return;
++    }
++  }
++  memory::store(memory_->TranslatePhysical(address), value);
++}
++
++void CommandProcessor::OrderGuestMemoryRead(uint32_t address) {
++  for (const DeferredGuestWrite& write : deferred_guest_writes_) {
++    if (write.address == (address & ~uint32_t(3))) {
++      DrainDeferredGuestWrites(true);
++      return;
++    }
++  }
++}
++
++void CommandProcessor::DrainDeferredGuestWrites(bool await) {
++  if (deferred_guest_writes_.empty()) {
++    return;
++  }
++  if (await) {
++    FlushGuestMemoryWrites();
++  } else if (!PollGuestMemoryWrites()) {
++    return;
++  }
++  std::atomic_thread_fence(std::memory_order_release);
++  for (const DeferredGuestWrite& write : deferred_guest_writes_) {
++    memory::store(memory_->TranslatePhysical(write.address), write.value);
++  }
++  deferred_guest_writes_.clear();
++}
++
+ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t write_index) {
+   SCOPE_profile_cpu_f("gpu");
+ 
+@@ -662,6 +734,8 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
+   primary_reader_ = nullptr;
+ 
+   OnPrimaryBufferEnd();
++  // AO2DC: deliver fence writes whose GPU work has finished meanwhile.
++  DrainDeferredGuestWrites(false);
+ 
+   return write_index;
+ }
+@@ -1021,6 +1095,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+   uint32_t wait = reader->ReadAndSwap<uint32_t>();
+ 
+   bool is_memory = (wait_info & 0x10) != 0;
++  if (is_memory) {
++    OrderGuestMemoryRead(poll_reg_addr);  // AO2DC: see a queued fence write to this address.
++  }
+ 
+   bool matched = false;
+   // Local addition (AO2DC): report waits that do not finish.
+@@ -1084,9 +1161,11 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+       // Report how far the primary buffer has been consumed before blocking.
+       progress_written = true;
+       WriteBackPrimaryReadPointer();
+-      // AO2DC: the awaited value may come from a queued memexport readback.
++      // AO2DC: the awaited value may come from a queued memexport readback or a queued fence
++      // write; deliver them (waiting for the GPU).
+       if (is_memory) {
+         FlushGuestMemoryWrites();
++        DrainDeferredGuestWrites(true);
+         continue;
+       }
+     }
+@@ -1155,16 +1234,15 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
+   auto endianness = static_cast<xenos::Endian>(mem_addr & 0x3);
+   mem_addr &= ~0x3;
+   reg_val = GpuSwap(reg_val, endianness);
+-  memory::store(memory_->TranslatePhysical(mem_addr), reg_val);
++  // AO2DC: the guest may treat this write as a fence (patch 0004 flushed here).
++  WriteGuestFenceValue(mem_addr, reg_val);
+ 
+   return true;
+ }
+ 
+ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader, uint32_t packet,
+                                                     uint32_t count) {
+-  if (REXCVAR_GET(ao2dc_memexport_fence_wait)) {
+-    FlushGuestMemoryWrites();  // AO2DC: the guest may treat this write as a fence.
+-  }
++  // AO2DC: the guest may treat this write as a fence (WriteGuestFenceValue).
+   uint32_t write_addr = reader->ReadAndSwap<uint32_t>();
+   for (uint32_t i = 0; i < count - 1; i++) {
+     uint32_t write_data = reader->ReadAndSwap<uint32_t>();
+@@ -1172,7 +1250,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
+     auto endianness = static_cast<xenos::Endian>(write_addr & 0x3);
+     auto addr = write_addr & ~0x3;
+     write_data = GpuSwap(write_data, endianness);
+-    memory::store(memory_->TranslatePhysical(addr), write_data);
++    WriteGuestFenceValue(addr, write_data);
+     write_addr += 4;
+   }
+ 
+@@ -1193,6 +1271,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
+     // Memory.
+     auto endianness = static_cast<xenos::Endian>(poll_reg_addr & 0x3);
+     poll_reg_addr &= ~0x3;
++    OrderGuestMemoryRead(poll_reg_addr);  // AO2DC
+     value = memory::load<uint32_t>(memory_->TranslatePhysical(poll_reg_addr));
+     value = GpuSwap(value, endianness);
+   } else {
+@@ -1233,7 +1312,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
+       auto endianness = static_cast<xenos::Endian>(write_reg_addr & 0x3);
+       write_reg_addr &= ~0x3;
+       write_data = GpuSwap(write_data, endianness);
+-      memory::store(memory_->TranslatePhysical(write_reg_addr), write_data);
++      WriteGuestMemoryOrdered(write_reg_addr, write_data);  // AO2DC
+     } else {
+       // Register.
+       WriteRegister(write_reg_addr, write_data);
+@@ -1261,9 +1340,6 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader
+ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* reader,
+                                                           uint32_t packet, uint32_t count) {
+   // generate a VS|PS_done event
+-  if (REXCVAR_GET(ao2dc_memexport_fence_wait)) {
+-    FlushGuestMemoryWrites();  // AO2DC: the guest may treat this write as a fence.
+-  }
+   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
+   uint32_t address = reader->ReadAndSwap<uint32_t>();
+   uint32_t value = reader->ReadAndSwap<uint32_t>();
+@@ -1281,7 +1357,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
+   auto endianness = static_cast<xenos::Endian>(address & 0x3);
+   address &= ~0x3;
+   data_value = GpuSwap(data_value, endianness);
+-  memory::store(memory_->TranslatePhysical(address), data_value);
++  // AO2DC: the guest may treat this write as a fence.
++  WriteGuestFenceValue(address, data_value);
+   return true;
+ }
+ 
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index 744cdb0..c5c346a 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -40,6 +40,7 @@
+ #include <memory>
+ #include <string>
+ 
++REXCVAR_DECLARE(bool, ao2dc_defer_fence_writes);
+ REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+@@ -2117,7 +2118,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+   // AO2DC: results of memexporting draws are due by the swap.
+   {
+     uint64_t stalls_before = ao2dc_perf_.memexport_flush_stalls;
+-    ApplyMemexportReadbacks(true);
++    // With deferred fence writes the fence guarding the results waits for them instead.
++    ApplyMemexportReadbacks(!REXCVAR_GET(ao2dc_defer_fence_writes));
++    DrainDeferredGuestWrites(false);
+     ao2dc_perf_.memexport_swap_stalls += ao2dc_perf_.memexport_flush_stalls - stalls_before;
+   }
+   ++ao2dc_perf_.swaps;
+@@ -3339,6 +3342,11 @@ void D3D12CommandProcessor::FlushGuestMemoryWrites() {
+   ApplyMemexportReadbacks(true);
+ }
+ 
++bool D3D12CommandProcessor::PollGuestMemoryWrites() {
++  ApplyMemexportReadbacks(false);
++  return memexport_pending_.empty();
++}
++
+ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_size) {
+   if (!total_size || memexport_ranges_.empty()) {
+     return true;
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index f10210a..44f8e57 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -52,6 +52,7 @@
+ // Vulkan-only build.
+ REXCVAR_DECLARE(bool, ao2dc_memexport_unscales);
+ REXCVAR_DECLARE(bool, ao2dc_memexport_early_submit);
++REXCVAR_DECLARE(bool, ao2dc_defer_fence_writes);
+ REXCVAR_DECLARE(bool, ao2dc_readback_min_max_tiles);
+ REXCVAR_DECLARE(bool, ao2dc_readback_or_tile_flags);
+ REXCVAR_DECLARE(bool, ao2dc_readback_fill_shared_memory);
+@@ -2285,8 +2286,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+-  // AO2DC: results of memexporting draws are due by the swap.
+-  ApplyMemexportReadbacks(true);
++  // AO2DC: results of memexporting draws are due by the swap - or, with deferred fence writes,
++  // by the fence that guards them, so the swap does not have to wait for the GPU.
++  ApplyMemexportReadbacks(!REXCVAR_GET(ao2dc_defer_fence_writes));
++  DrainDeferredGuestWrites(false);
+ 
+   if (!graphics_system_)
+     return;
+@@ -4372,6 +4375,11 @@ void VulkanCommandProcessor::ApplyMemexportReadbacks(bool await) {
+ 
+ void VulkanCommandProcessor::FlushGuestMemoryWrites() { ApplyMemexportReadbacks(true); }
+ 
++bool VulkanCommandProcessor::PollGuestMemoryWrites() {
++  ApplyMemexportReadbacks(false);
++  return vk_memexport_pending_.empty();
++}
++
+ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_size) {
+   if (!total_size || memexport_ranges_.empty()) {
+     return true;

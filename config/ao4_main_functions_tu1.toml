@@ -1863,3 +1863,12 @@ address = 0x82E558DC
 name = "Ao2dcDeferEmitterBufferFree"
 registers = ["r4"]
 jump_address_on_true = 0x82E558E0
+
+# Customization menu handler sub_834E05D0: `lwz r6,8(r9)` after a std::map operator[] that returns null for an item
+# missing from the player's list (split-screen, Player 1 after Player 2). src/main_hooks/customize_slot_guard.cpp
+# skips to the handler's own exit instead of crashing.
+[[midasm_hook]]
+address = 0x834E26A0
+name = "Ao2dcGuardCustomizeSlot"
+registers = ["r9", "r3", "r1"]
+jump_address_on_true = 0x834E4118

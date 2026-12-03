@@ -83,6 +83,131 @@ On top of the plain recompilation:
   GPU cannot hold 60 (`src/main_hooks/frame_rate_hook.cpp`). It is all or nothing: it only turns on
   when `video_mode_refresh_rate` is 60 (the default), otherwise the game stays at 30 and the log
   says why. Also set `readback_resolve = "fast"` (the shipped 30 FPS setting is `"full"`, which costs too much at 60 FPS).
+- **Renderers: D3D12 (default) and Vulkan (optional, experimental, SDK patch 0024)** - the normal build
+  (`build_from_dump.bat` or the `win-amd64-release` preset) contains both; no special build is
+  needed. The game starts with D3D12. To use Vulkan, add this line to `settings/hardware.toml` and
+  restart the game:
+
+  ```
+  gpu_backend = "vulkan"
+  ```
+
+  To go back to D3D12, delete that line (or set `gpu_backend = "any"` or `"d3d12"`) and restart.
+  The renderer is chosen once at start; changing it always needs a restart. One run can also be
+  started with `--gpu_backend=vulkan` on the command line. Vulkan needs a GPU driver with Vulkan
+  support (the game loads the driver's Vulkan library at start; the build needs no extra tools or
+  downloads for it). The game does not fall back to D3D12 on its own. From reading the code (not
+  tested on a PC without a Vulkan driver): if Vulkan cannot start, the game stops at start and the
+  log in `logs\` says why; remove the line to return to D3D12. Vulkan was tested on one AMD GPU (RX 7700 XT); D3D12 is the
+  better-tested renderer. **Vulkan is experimental:** in a hand-played 1.7 test of the Prologue (1x,
+  60 FPS mode) it looked right but its frame rate dipped quite a bit more than on D3D12, and the sun
+  flickered a little in the "Permission to Engage" cutscene. The D3D12-only patches 0034-0036 do not
+  apply to it. Split-screen on Vulkan was not tested for 1.7.
+- **2x resolution scale (optional; SDK patches 0022-0024)** - renders the game at 2560x1440 instead
+  of its native 1280x720. Off by default. To turn it on, add this line to `settings/hardware.toml`
+  and restart the game:
+
+  ```
+  resolution_scale = 2
+  ```
+
+  To turn it off, delete the line (or set `resolution_scale = 1`) and restart; the scale is read
+  only at start. It works on both renderers. Patches 0022/0023 fix what broke at 2x (a texture copy
+  that removed the GPU device, and particles and smoke drawn wrong); 0024 adds the same fixes to
+  Vulkan. Only 2x is tested: the setting accepts up to 8, but 3x and higher are not supported by
+  this project. No extra build step or dependency is needed.
+
+  Cost: 2x draws four times as many pixels, so how much it costs depends on the GPU. Measured on
+  one PC (RX 7700 XT), Mission 7, a test build with this release's SDK patches, 1x vs 2x with
+  everything else equal, one scripted run each. All 60 FPS runs used fast readback
+  (`readback_resolve = "fast"`); all 30 FPS runs used the shipped full readback (`"full"`). Frame
+  counts are exact: the game's frame-time log counts every frame, summed over the steady part of
+  each run (loading excluded).
+
+  60 FPS, fast readback:
+
+  | Renderer | scale | frames (time) | average FPS | frames over 20 ms | frames over 25 ms |
+  |---|---|---|---|---|---|
+  | D3D12 | 1x | 7778 (130 s) | 59.8 | 114 (1.5 %) | 20 (0.3 %) |
+  | D3D12 | 2x | 7531 (130 s) | 57.9 | 488 (6.5 %) | 54 (0.7 %) |
+  | Vulkan | 1x | 7813 (130 s) | 60.1 | 32 (0.4 %) | 15 (0.2 %) |
+  | Vulkan | 2x | 7615 (130 s) | 58.6 | 49 (0.6 %) | 17 (0.2 %) |
+
+  30 FPS, full readback (shipped):
+
+  | Renderer | scale | frames (time) | average FPS | frames over 36.7 ms | GPU readback wait |
+  |---|---|---|---|---|---|
+  | D3D12 | 1x | 3600 (120 s) | 30.0 | 51 (1.4 %) | 8.1 ms per frame |
+  | D3D12 | 2x | 3602 (120 s) | 30.0 | 74 (2.1 %) | 15.2 ms per frame |
+  | Vulkan | 1x | 3611 (120 s) | 30.1 | 33 (0.9 %) | 7.8 ms per frame * |
+  | Vulkan | 2x | 3599 (120 s) | 30.0 | 33 (0.9 %) | 14.7 ms per frame * |
+
+  At 30 FPS every frame takes about 33 ms, so the slow-frame line is 36.7 ms (10 % over). The
+  readback wait is not measured the same way on both renderers: D3D12's comes from its 5-second
+  log summaries (average over the windows above); * Vulkan's from a separate per-frame trace over
+  the last 100 s of the same run. Compare 1x to 2x within one renderer, not across renderers.
+
+  On this GPU 30 FPS holds at 2x, but the wait for the GPU at each frame's readbacks about doubles,
+  so a slower GPU runs out of time sooner. At 60 FPS 2x adds frame-time spikes, more on D3D12. On
+  weak GPUs, 2x is not suitable: an integrated GPU with about 2 compute units already needed about
+  68 ms of GPU work per frame at 1x (see "Slower GPUs and handhelds" below).
+- **Frame pacing and performance (SDK patches 0025-0028)** - fewer stalls between the game, the GPU
+  thread and the GPU. Each fix can be turned off on its own (restart needed):
+  - 0025 `ao2dc_separate_guest_interrupt_lock`: the game's "interrupts disabled" sections (around
+    every job-system atomic) use their own lock instead of the process-wide one the GPU thread needs.
+  - 0026 `ao2dc_defer_fence_writes`, `ao2dc_flush_memexport_when_idle`: GPU fence writes wait in a
+    queue behind pending memexport results instead of stalling the GPU thread at every fence.
+  - 0027 `ao2dc_async_occlusion_queries` (D3D12): sun-flare occlusion results are delivered when the
+    GPU has finished them instead of the GPU thread waiting for the GPU at every query.
+  - 0028 `ao2dc_memexport_wait_newest_only`: when memexport results are needed, wait only for the
+    GPU work that holds them, not for all queued GPU work.
+
+  Measured on one PC (RX 7700 XT), Mission 7 at 2x resolution scale, 60 FPS mode, `readback_resolve
+  = "fast"`, same build with the fixes on and off: D3D12 42.2 -> 49.8 FPS average, frames over 25 ms
+  1513 -> 326 in 130 s; Vulkan 38.4 -> 40.6 FPS (before patch 0029, below). Those runs had a busy browser in the background;
+  on a quiet system the same fixes measured about 59 FPS on D3D12. 30 FPS mode is unchanged (30.0).
+  This improves frame pacing and performance; it does **not** give a locked 60 FPS (see the next
+  item).
+- **Known issue: frame-time spikes at 60 FPS** - heavy scenes (explosions, smoke, Mission 7 at 2x)
+  still have frames over 20 ms (several percent of frames) and the average stays a little under 60.
+  The GPU itself is not the limit (about 12-14 ms of GPU work per frame on D3D12, never over 16.7 ms
+  measured); the GPU thread's CPU work and its waits for queued GPU work happen one after the other.
+  Fixing that needs a larger change to how GPU work is submitted and waited for; not done yet.
+- **Vulkan resolve readback filter (SDK patch 0029)** - the optional Vulkan backend now honours
+  `readback_resolve_formats` and `readback_resolve_small_bytes` like D3D12 (before, it read every
+  resolve back to the CPU). A resolve is read back only if its format is in the list, or it is no
+  larger than `readback_resolve_small_bytes` (default 16384 bytes); the others stay on the GPU. An
+  empty list reads back everything. The filter does not depend on `readback_resolve`, which only
+  sets how a wanted readback waits: `"full"` waits for the GPU at the resolve, `"fast"`/`"some"`
+  use the previous frame's copy, `"none"` reads nothing back. The shipped values (`"full"`, `"38"`)
+  are unchanged; D3D12 code is untouched. To turn the filter off: `readback_resolve_formats = ""`.
+
+  Measured on one PC (RX 7700 XT), same build with only `readback_resolve_formats` changed
+  (`"38"` vs `""`), Mission 7 at 2x, 60 FPS mode, background CPU load 1-4 %, steady gameplay
+  (last 100 s of scripted play; loading excluded), two runs each:
+
+  | Vulkan | filter | average FPS | frames over 20 ms | frames over 25 ms |
+  |---|---|---|---|---|
+  | `fast` | on | 59.7 / 58.7 | 22 / 40 | 16 / 13 |
+  | `fast` | off | 45.6 / 46.0 | 4764 / 4061 | 478 / 1138 |
+  | `full` | on | 52.8 / 53.0 | 1982 / 2039 | 22 / 26 |
+  | `full` | off | 31.2 / 30.8 | 4059 / 4001 | 4059 / 4001 |
+
+  (Frame counts are per run of about 105-130 s.) A third, traced run per case: the filter cut
+  readbacks from about 62 to 13 per frame (79 % skipped). With `full`, the time spent waiting for the
+  GPU at readbacks fell from 23.8 to 13.4 ms per frame and p99 from 37.6 to 22.7 ms; with `fast`
+  that wait is near zero either way (0.03 ms per frame), so the gain there (p99 25.9 -> 19.6 ms,
+  frames over 20 ms 59.7 % -> 0.5 %) comes from the per-readback copy work. The filter is the
+  cause of the Vulkan gap in these scenes: with it, release Vulkan matches the development build
+  (58.7 / 58.6 FPS fast, 51.7 full) and D3D12 in the same session (58.0 / 57.6 FPS fast). Smoke,
+  sun, lighting and exposure looked the same with the filter on and off in screenshots. With
+  `full`, about 10 % of frames still take over 20 ms (see the known issue above).
+- **Vulkan: stripes and 32-pixel blocks fixed (SDK patch 0030)** - two D3D12 fixes listed above
+  were missing from the optional Vulkan backend, so on Vulkan 3D scenes showed lighter and darker
+  horizontal bands and 32-pixel blocks. Vulkan now also replaces the striped ambient occlusion
+  (`ao2dc_disable_ssao`) and keeps the GPU's newer copy after a delayed readback. D3D12 code is
+  untouched. Checked on one PC (RX 7700 XT): the Mission 1 intro on Vulkan no longer shows the
+  blocks.
 - **FSR upscaling (optional)** - AMD FidelityFX Super Resolution 1 for the final image. The default is
   still the plain bilinear scaling. Turn it on with `present_effect = "fsr"` in `settings/hardware.toml`
   (a restart is needed); `present_effect = "bilinear"` turns it off again. `build_from_dump.bat` builds
@@ -108,7 +233,42 @@ On top of the plain recompilation:
   a backup (confirmed, applied at the next start before any save is opened, with a recovery backup
   first) and import the saves of an older release. Backups live in
   `Saved Games\BrewSparrow\ArmyOfTwoTDC\Backups`, shared by all release folders. Details:
-  `docs/SAVE_MANAGER.md`.
+  `docs/SAVE_MANAGER.md`. Split-screen Player 2 can sign in a separate local profile there, so their
+  progress is saved apart from Player 1's (SDK patch 0031).
+- **Split-screen fixes** - the first controller to press START at the title screen is Player 1
+  (SDK patch 0032, `start_claims_player_one = false` turns it off). With `readback_resolve = "fast"`
+  each view gets its own previous-frame lighting tiles, which removes black blocks and blocky fire
+  and smoke in split-screen (SDK patch 0033, `ao2dc_readback_per_occurrence`); the shipped
+  `full` readback was not affected. Vulkan: sun flares are hidden behind rock again (same patch).
+  The customization menu no longer crashes for Player 1 after Player 2 changed items
+  (`src/main_hooks/customize_slot_guard.cpp`, Title Update 1 build only).
+- **Fewer slow frames in combat: texture memory is reused (SDK patch 0034, D3D12 only)** - the
+  video memory of textures the game drops is kept (up to 256 MB) and reused, instead of being freed
+  and allocated again. Measured on one PC (RX 7700 XT), Mission 7, 1x, hand-played: frames over
+  20 ms fell from about 10 % to 2 %; at 2x, frames over 25 ms roughly halved. It does not lock heavy
+  fights to 60 FPS. `ao2dc_texture_pool_mb = 0` in `settings/hardware.toml` turns it off. Not tested in split-screen.
+- **2x resolution: lines, dark boxes and broken smoke fixed (SDK patch 0035, D3D12 only)** - at
+  `resolution_scale = 2` there were thin vertical lines across the screen, dark squares and bands on
+  lit walls, blocky smoke, and square holes in smoke along rooftops. Checked by eye in Mission 7 on
+  one PC (RX 7700 XT); not checked over a whole campaign, in split-screen or at 3x and higher. The
+  fixes are on by default; `settings/hardware.toml` can turn each off:
+  `ao2dc_snorm16_blend_fix` (blocky smoke, also active at 1x), `ao2dc_fix_scaled_copy_edges` and
+  `ao2dc_fix_scaled_tile_seams` (lines), `ao2dc_fix_scaled_pixel_memexport` (dark squares),
+  `ao2dc_fix_scaled_smoke_tiles` (smoke holes), each `= false`. Vulkan does not have them.
+- **Higher and steadier frame rate: copy on first read (SDK patch 0036, D3D12, `full` readback)** -
+  instead of waiting for the graphics card each time the game asks for a rendered result back, the
+  copy is waited for only when the game actually reads it (after Xenia Canary). Measured on one PC
+  (RX 7700 XT): Mission 7 at 1x, frames over 20 ms fell from 5.6 % to 0.8 %; the Prologue at 2x went
+  from about 41 FPS to mostly 60. 2x can still stutter in fights. `ao2dc_readback_on_access = false`
+  in `settings/hardware.toml` turns it off; do that if the game freezes: two unexplained freezes were
+  seen in early test runs with it. Not tested in split-screen.
+- **Known limitation: stair-stepped fire and smoke edges** - some fire, smoke and explosions show
+  stair-stepped edges where they meet walls. Observed on both renderers and across fast/full
+  readback and RTV/ROV. Low-resolution effects are a suspected cause; original Xbox 360 appearance
+  has not been verified.
+- **Known issue: Chapter 6 barrier in split-screen** - in "Baptism by Fire", when one player is
+  far behind, the barrier may not let the players through; reaching it together works. Tracked
+  separately; not investigated yet.
 - **Stale texture guard** - Chapter 35 (Narco Hell, Rooftop Rampage) used to stop with "Call to invalid or unregistered function at guest address 0x1A200154": a render job bound a texture object that had already been freed. `src/main_hooks/stale_bind_guard.cpp` treats such an object as "no texture" (the engine's default) instead of calling through it; live objects are untouched. Logged as "Stale texture bound" (first few, then powers of two). `ao2dc_guard_stale_bind = false` turns it off. Title Update 1 build only.
 - **Null filesystem device guard** - in Chapter 18 (Last Resort, Room Service) a job sometimes crashed with a read of guest address 0x0000000A: a sound request (a music file) was set up with a path buffer whose contents had been reused, so the device lookup returned nothing and the code read through it. `src/main_hooks/fs_device_diag.cpp` drops that request instead of crashing (logged as "Filesystem request with no device dropped"). `ao2dc_test_null_fs_device = true` forces the case for music requests to test it. Title Update 1 build only.
 - **Emitter buffer guard** - the cause of the Chapter 18 bad music path above (a corrupt `fb:<guid>,...` stream path, "BAD AT ENQUEUE", "no device"). A sound emitter builds the request text in its own 512-byte scratch buffer, a sound instance keeps a raw pointer to it, and the emitter's destructor (`sub_82E55868`) can free the buffer before the instance's next update (`sub_82E385F8`) copies the text; the allocator's free-list link then overwrites the first bytes of the path. `src/main_hooks/emitter_buffer_guard.cpp` delays that one free (hook at 0x82E558DC in `config/ao4_main_functions_tu1.toml`): buffers wait in a queue and are really freed after at least 64 later destructions and 250 ms (or 256 destructions in a burst, logged as "held only"), so nothing leaks. `ao2dc_guard_emitter_buffer = false` turns it off; the null filesystem device guard stays as a backstop. Title Update 1 build only. Checked with the same build and only this setting changed, 25 runs each: 0 corrupt with the guard, 5 corrupt without it; 0 corrupt in 16 more runs with diagnostics off (Chapter 18 x11, Chapter 35 x2, Chapter 18 at 60 FPS x3), normal quit flushes the log, 30 FPS gameplay stays at 30.00 FPS with game time equal to wall time. Not proven: why the destructor runs before the update only in some runs. Troubleshooting: `ao2dc_diag_fs_requests = true` logs the request text, the buffer's free and whether the update read a guard-held buffer.
@@ -122,6 +282,8 @@ On top of the plain recompilation:
 ## Requirements
 
 - Windows 10/11, a Direct3D 12 GPU with rasterizer-ordered views (any recent AMD/NVIDIA/Intel)
+- Only for the optional Vulkan renderer: a GPU driver with Vulkan support (nothing extra is needed
+  to build it; its sources come with the SDK)
 - CMake 3.25+
 - Git (SDK submodule + patches)
 - Ninja
@@ -142,6 +304,11 @@ git clone --recursive <this repo>
 # or, in an existing clone:
 git submodule update --init --recursive
 ```
+
+**Known issue:** this repository declares the submodule in `.gitmodules` but does not yet record
+which SDK revision it uses, so the two commands above do not fetch the SDK. Until that is fixed,
+use the build kit `Ao2TDC-win64.zip` from the Releases page, which contains the SDK (see
+`BUILDING.md`).
 
 Local SDK fixes live in `thirdparty/patches/` and are applied to the submodule at configure time
 by `cmake/apply_sdk_patches.cmake` (idempotent; the submodule's commit is never changed).

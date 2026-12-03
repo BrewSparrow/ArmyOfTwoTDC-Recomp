@@ -1,0 +1,95 @@
+diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
+index 1cb3faa..34aef2f 100644
+--- a/include/rex/input/input_system.h
++++ b/include/rex/input/input_system.h
+@@ -53,6 +53,10 @@ class InputSystem : public system::IInputSystem {
+   void RefreshDevices();
+   InputDriver* DriverForDevice(DeviceId id);
+   const DeviceInfo* DeviceInfoFor(DeviceId id) const;
++  /// AO2DC split-screen: makes `id` guest user 0 (Player 1), swapping with the pad that had it.
++  /// Returns true when the assignment changed.
++  bool ClaimPlayerOne(DeviceId id);
++  bool player_one_claimed_ = false;
+ 
+   rex::ui::Window* window_ = nullptr;
+ 
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index cea56da..bbf4973 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -28,6 +28,9 @@ REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput
+     .allowed({"sdl", "xinput"});
+ 
+ REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
++REXCVAR_DEFINE_BOOL(start_claims_player_one, true, "Input",
++                    "The first controller to press START becomes player 1 (guest user 0), whatever "
++                    "order Windows listed the controllers in");
+ namespace rex::input {
+ 
+ static std::atomic<bool> g_captured{false};
+@@ -174,6 +177,45 @@ void InputSystem::RefreshDevices() {
+   }
+ }
+ 
++bool InputSystem::ClaimPlayerOne(DeviceId id) {
++  player_one_claimed_ = true;
++  size_t claimer = devices_.size();
++  for (size_t i = 0; i < devices_.size(); i++) {
++    if (devices_[i].id == id) {
++      claimer = i;
++    }
++  }
++  if (claimer == devices_.size() || devices_[claimer].synthetic || devices_[claimer].ordinal == 0) {
++    return false;
++  }
++  const uint32_t old = devices_[claimer].ordinal;
++  for (auto& device : devices_) {
++    if (!device.synthetic && device.ordinal == 0) {
++      device.ordinal = old;
++    }
++  }
++  devices_[claimer].ordinal = 0;
++  std::vector<size_t> order(devices_.size());
++  for (size_t i = 0; i < order.size(); i++) {
++    order[i] = i;
++  }
++  std::stable_sort(order.begin(), order.end(),
++                   [&](size_t a, size_t b) { return devices_[a].ordinal < devices_[b].ordinal; });
++  std::vector<DeviceInfo> devices;
++  std::vector<InputDriver*> owners;
++  for (size_t i : order) {
++    devices.push_back(devices_[i]);
++    owners.push_back(device_owners_[i]);
++  }
++  devices_ = std::move(devices);
++  device_owners_ = std::move(owners);
++  if (assignment_) {
++    assignment_->OnDevicesChanged(devices_);
++  }
++  REXLOG_INFO("Input: the controller that pressed START (was player {}) is now player 1", old + 1);
++  return true;
++}
++
+ InputDriver* InputSystem::DriverForDevice(DeviceId id) {
+   for (size_t i = 0; i < devices_.size(); i++) {
+     if (devices_[i].id == id) {
+@@ -241,6 +283,19 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+     if (driver->GetDeviceState(id, &state) != X_ERROR_SUCCESS) {
+       continue;
+     }
++    // AO2DC: the first pad to press START is Player 1. When that moves it to user 0, this poll
++    // reports no buttons; the next poll of user 0 sees START still held.
++    if (!player_one_claimed_ && (uint16_t(state.gamepad.buttons) & 0x0010) &&
++        REXCVAR_GET(start_claims_player_one)) {
++      const DeviceInfo* info = DeviceInfoFor(id);
++      if (info && !info->synthetic && ClaimPlayerOne(id)) {
++        if (out_state) {
++          *out_state = {};
++          out_state->packet_number = state.packet_number;
++        }
++        return X_ERROR_SUCCESS;
++      }
++    }
+     active_devices_.Observe(user_index, id, state.gamepad);
+     if (!any) {
+       merged = state;

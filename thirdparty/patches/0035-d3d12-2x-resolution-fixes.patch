@@ -1,0 +1,1031 @@
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+index 0505562..cab1fce 100644
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -366,6 +366,8 @@ class D3D12CommandProcessor : public CommandProcessor {
+   bool UpdateBindings(const D3D12Shader* vertex_shader, const D3D12Shader* pixel_shader,
+                       ID3D12RootSignature* root_signature, bool shared_memory_is_uav);
+   bool IssueCopy_ReadbackResolvePath();
++  // AO2DC: see ao2dc_fix_scaled_smoke_tiles.
++  void Ao2dcMergeSmokeTileMap(uint32_t written_address, uint32_t written_length);
+   void CopyMemexportRangesBeforeDraw();
+   bool QueueMemexportReadback(uint32_t total_size);
+   void ApplyMemexportReadbacks(bool await);
+@@ -630,6 +632,7 @@ class D3D12CommandProcessor : public CommandProcessor {
+   };
+   Microsoft::WRL::ComPtr<ID3D12RootSignature> resolve_downscale_root_signature_;
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> resolve_downscale_pipeline_;
++  Microsoft::WRL::ComPtr<ID3D12PipelineState> ao2dc_merge_tile_map_pipeline_;
+   Microsoft::WRL::ComPtr<ID3D12Resource> resolve_downscale_buffer_;
+   uint32_t resolve_downscale_buffer_size_ = 0;
+ 
+@@ -692,6 +695,9 @@ class D3D12CommandProcessor : public CommandProcessor {
+   bool ff_scissor_update_needed_;
+   bool ff_blend_factor_update_needed_;
+   bool ff_stencil_ref_update_needed_;
++  // AO2DC (ao2dc_snorm16_blend_fix): the current draw uses the corrected blend.
++  bool ao2dc_blend_fix_draw_ = false;
++  bool ao2dc_snap_tiles_draw_ = false;
+ 
+   // Currently bound pipeline, either a graphics pipeline from the pipeline
+   // cache (with potentially deferred creation - current_external_pipeline_ is
+diff --git a/include/rex/graphics/d3d12/render_target_cache.h b/include/rex/graphics/d3d12/render_target_cache.h
+index c4f0380..2aef123 100644
+--- a/include/rex/graphics/d3d12/render_target_cache.h
++++ b/include/rex/graphics/d3d12/render_target_cache.h
+@@ -90,6 +90,22 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+     return GetPath() == Path::kHostRenderTargets && !REXCVAR_GET(snorm16_render_target_full_range);
+   }
+ 
++  // AO2DC (ao2dc_snorm16_blend_fix): the full range remap divides alpha by 32 too, so
++  // "One, InvSrcAlpha" barely covers the destination. For such a draw the shader keeps alpha
++  // unscaled for InvSrcAlpha, and the alpha source factor is a constant 1/32 for the stored value.
++  // shortcut: only a lone RT0 with this one blend mode, widen if other modes show faults.
++  bool Ao2dcSnorm16BlendFix(const RegisterFile& regs, uint32_t normalized_color_mask) const {
++    if (!REXCVAR_GET(ao2dc_snorm16_blend_fix) || GetPath() != Path::kHostRenderTargets ||
++        IsFixed16TruncatedToMinus1To1() || !normalized_color_mask ||
++        (normalized_color_mask & ~uint32_t(0xF))) {
++      return false;
++    }
++    // Color and alpha: source One (1), add (0), destination InvSrcAlpha (7).
++    return regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]).color_format ==
++               xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
++           (regs[reg::RB_BLENDCONTROL::rt_register_indices[0]] & 0x1FFF1FFF) == 0x07010701;
++  }
++
+   bool depth_float24_round() const { return depth_float24_round_; }
+   bool depth_float24_convert_in_pixel_shader() const {
+     return depth_float24_convert_in_pixel_shader_;
+diff --git a/include/rex/graphics/flags.h b/include/rex/graphics/flags.h
+index 2cf24c4..b1695dd 100644
+--- a/include/rex/graphics/flags.h
++++ b/include/rex/graphics/flags.h
+@@ -41,6 +41,7 @@ REXCVAR_DECLARE(bool, native_stencil_value_output_d3d12_intel);
+ REXCVAR_DECLARE(bool, gamma_render_target_as_unorm16);
+ REXCVAR_DECLARE(bool, native_2x_msaa);
+ REXCVAR_DECLARE(bool, snorm16_render_target_full_range);
++REXCVAR_DECLARE(bool, ao2dc_snorm16_blend_fix);
+ REXCVAR_DECLARE(bool, mrt_edram_used_range_clamp_to_min);
+ REXCVAR_DECLARE(bool, direct_host_resolve);
+ 
+diff --git a/include/rex/graphics/pipeline/shader/dxbc_translator.h b/include/rex/graphics/pipeline/shader/dxbc_translator.h
+index bb66b5c..4a9b001 100644
+--- a/include/rex/graphics/pipeline/shader/dxbc_translator.h
++++ b/include/rex/graphics/pipeline/shader/dxbc_translator.h
+@@ -240,6 +240,10 @@ class DxbcShaderTranslator : public ShaderTranslator {
+     // depth / stencil or alpha test) is discarded instead of returning, so the host query
+     // counts only the pixels the Xbox 360 would count.
+     kSysFlag_ROVOcclusionDiscard_Shift,
++    // AO2DC (ao2dc_snorm16_blend_fix): undo the 1/32 on RT0 alpha (host render targets).
++    kSysFlag_Ao2dcUnscaledAlpha0_Shift,
++    // AO2DC (ao2dc_fix_scaled_tile_seams): put 16x16 point tiles on the pixel grid.
++    kSysFlag_Ao2dcSnapTiles_Shift,
+ 
+     kSysFlag_Count,
+ 
+@@ -265,6 +269,8 @@ class DxbcShaderTranslator : public ShaderTranslator {
+     kSysFlag_ROVStencilTest = 1u << kSysFlag_ROVStencilTest_Shift,
+     kSysFlag_ROVDepthStencilEarlyWrite = 1u << kSysFlag_ROVDepthStencilEarlyWrite_Shift,
+     kSysFlag_ROVOcclusionDiscard = 1u << kSysFlag_ROVOcclusionDiscard_Shift,
++    kSysFlag_Ao2dcUnscaledAlpha0 = 1u << kSysFlag_Ao2dcUnscaledAlpha0_Shift,
++    kSysFlag_Ao2dcSnapTiles = 1u << kSysFlag_Ao2dcSnapTiles_Shift,
+   };
+   static_assert(kSysFlag_Count <= 32, "Too many flags in the system constants");
+ 
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index 825e193..e1ce1cd 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -185,6 +185,7 @@ namespace shaders {
+ #include "../shaders/bytecode/d3d12_5_1/fxaa_cs.h"
+ #include "../shaders/bytecode/d3d12_5_1/fxaa_extreme_cs.h"
+ #include "../shaders/bytecode/d3d12_5_1/resolve_downscale_cs.h"
++#include "../shaders/bytecode/d3d12_5_1/ao2dc_merge_tile_map_cs.h"
+ }  // namespace shaders
+ 
+ D3D12CommandProcessor::D3D12CommandProcessor(D3D12GraphicsSystem* graphics_system,
+@@ -1664,6 +1665,10 @@ bool D3D12CommandProcessor::SetupContext() {
+         ui::d3d12::util::CreateComputePipeline(device, shaders::resolve_downscale_cs,
+                                                sizeof(shaders::resolve_downscale_cs),
+                                                resolve_downscale_root_signature_.Get());
++    *(ao2dc_merge_tile_map_pipeline_.ReleaseAndGetAddressOf()) =
++        ui::d3d12::util::CreateComputePipeline(device, shaders::ao2dc_merge_tile_map_cs,
++                                               sizeof(shaders::ao2dc_merge_tile_map_cs),
++                                               resolve_downscale_root_signature_.Get());
+   }
+   if (!resolve_downscale_root_signature_ || !resolve_downscale_pipeline_) {
+     resolve_downscale_pipeline_.Reset();
+@@ -1813,6 +1818,22 @@ bool D3D12CommandProcessor::SetupContext() {
+   return true;
+ }
+ 
++REXCVAR_DEFINE_BOOL(ao2dc_fix_scaled_tile_seams, true, "GPU/D3D12",
++                    "AO2DC: at resolution scale > 1, remove the lines between the smoke composite "
++                    "tiles");
++
++REXCVAR_DEFINE_BOOL(ao2dc_fix_scaled_copy_edges, true, "GPU/D3D12",
++                    "AO2DC: at resolution scale > 1, remove the line left by the game's depth "
++                    "rebuild copies (trim the last strip's spill, fill the first column and row)");
++
++REXCVAR_DEFINE_BOOL(ao2dc_fix_scaled_pixel_memexport, true, "GPU/D3D12",
++                    "AO2DC: at resolution scale > 1, make pixel shader memory export read the same "
++                    "coordinates as at 1x (dark light tiles)");
++
++REXCVAR_DEFINE_BOOL(ao2dc_fix_scaled_smoke_tiles, true, "GPU/D3D12",
++                    "AO2DC: at resolution scale > 1, give all samples of a smoke tile map entry "
++                    "the same value (squares with no smoke)");
++
+ void D3D12CommandProcessor::ShutdownContext() {
+   AwaitAllQueueOperationsCompletion();
+   InvalidateAllVertexBufferResidency();
+@@ -1872,6 +1893,7 @@ void D3D12CommandProcessor::ShutdownContext() {
+   fxaa_extreme_pipeline_.Reset();
+   fxaa_pipeline_.Reset();
+   fxaa_root_signature_.Reset();
++  ao2dc_merge_tile_map_pipeline_.Reset();
+   resolve_downscale_pipeline_.Reset();
+   resolve_downscale_root_signature_.Reset();
+ 
+@@ -2891,8 +2913,51 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   scissor.extent[1] *= draw_resolution_scale_y;
+ 
+   // Update viewport, scissor, blend factor and stencil reference.
++  ao2dc_blend_fix_draw_ = render_target_cache_->Ao2dcSnorm16BlendFix(regs, normalized_color_mask);
+   UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control);
+ 
++  // AO2DC (ao2dc_fix_scaled_pixel_memexport): at even resolution scales only the host pixel right
++  // and below the guest pixel's center exports, so the interpolated coordinates it exports with are
++  // a quarter guest pixel late. The game packs its per-tile light lists that way, 8 entries per
++  // guest pixel, so every list came out 2 entries off (dark tiles). Move such draws half a host
++  // pixel so that host pixel samples where the guest pixel does at 1x. The next draw sets its own
++  // viewport again.
++  if (REXCVAR_GET(ao2dc_fix_scaled_pixel_memexport) && memexport_used_pixel &&
++      (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) &&
++      REXCVAR_GET(half_pixel_offset) &&
++      regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero) {
++    D3D12_VIEWPORT shifted = ff_viewport_;
++    shifted.TopLeftX += (draw_resolution_scale_x & 1) ? 0.0f : 0.5f;
++    shifted.TopLeftY += (draw_resolution_scale_y & 1) ? 0.0f : 0.5f;
++    SetViewport(shifted);
++    static bool logged = false;
++    if (!logged) {
++      logged = true;
++      REXGPU_INFO("AO2DC: aligned a pixel shader memory export draw");
++    }
++  }
++
++  // AO2DC (ao2dc_fix_scaled_tile_seams): the game blends its half resolution smoke over the scene
++  // as 16x16 point tiles placed a fraction of a pixel off the grid. Harmless at 1x; at 2x edges
++  // straddle pixel centers, so border pixels are blended twice (dark line) or not at all.
++  ao2dc_snap_tiles_draw_ =
++      REXCVAR_GET(ao2dc_fix_scaled_tile_seams) &&
++      primitive_type == xenos::PrimitiveType::kPointList &&
++      (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) &&
++      ff_viewport_.Width == float(1280 * draw_resolution_scale_x) &&
++      ff_viewport_.Height == float(704 * draw_resolution_scale_y) &&
++      // Half sizes in 1/16 pixels: 16x16. Color blending One, InvSrcAlpha.
++      regs.Get<reg::PA_SU_POINT_SIZE>().width == 128 &&
++      regs.Get<reg::PA_SU_POINT_SIZE>().height == 128 &&
++      (regs[reg::RB_BLENDCONTROL::rt_register_indices[0]] & 0x1FFF) == 0x0701;
++  if (ao2dc_snap_tiles_draw_) {
++    static bool logged = false;
++    if (!logged) {
++      logged = true;
++      REXGPU_INFO("AO2DC: snapping the smoke composite tiles to the pixel grid");
++    }
++  }
++
+   // Update system constants before uploading them.
+   // TODO(Triang3l): With ROV, pass the disabled render target mask for safety.
+   UpdateSystemConstantValues(memexport_used, primitive_polygonal,
+@@ -3050,6 +3115,71 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   // Must not call anything that may change the primitive topology from now on!
+ 
+   // Draw.
++  // AO2DC (ao2dc_fix_scaled_copy_edges): the game rebuilds depth with opaque 80 pixel wide copy
++  // strips. The D3D9 half pixel is a whole host pixel at 2x, so (1) the target's first column and
++  // row are never drawn and (2) the last strip, which stops one 80 pixel tile short of the pitch,
++  // spills a column into the next EDRAM tile row (the visible line at x=40). Trim that spill and
++  // fill the first column and row from their neighbours. Never move the draw itself: the game's
++  // shader picks half tiles from the interpolated coordinates.
++  // shortcut: only float2 rectangle lists whose positions are already clip space, as this copy is.
++  const D3D12_VIEWPORT ao2dc_viewport = ff_viewport_;
++  const D3D12_RECT ao2dc_scissor = ff_scissor_;
++  bool ao2dc_fill_column = false, ao2dc_fill_row = false;
++  if (REXCVAR_GET(ao2dc_fix_scaled_copy_edges) &&
++      primitive_type == xenos::PrimitiveType::kRectangleList && !memexport_used &&
++      normalized_color_mask == 0xF && !normalized_depth_control.z_enable &&
++      !normalized_depth_control.stencil_enable && !active_occlusion_query_.valid &&
++      (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) &&
++      REXCVAR_GET(half_pixel_offset) &&
++      regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero &&
++      // Source One, add, destination Zero for both color and alpha.
++      (regs[reg::RB_BLENDCONTROL::rt_register_indices[0]] & 0x1FFF1FFF) == 0x00010001 &&
++      vertex_shader->vertex_bindings().size() == 1 &&
++      vertex_shader->vertex_bindings()[0].stride_words == 2) {
++    xenos::xe_gpu_vertex_fetch_t fetch =
++        regs.GetVertexFetch(vertex_shader->vertex_bindings()[0].fetch_constant);
++    if (fetch.type == xenos::FetchConstantType::kVertex && fetch.size == 3 * 2) {
++      const float* vertices = reinterpret_cast<const float*>(
++          memory_->TranslatePhysical(fetch.address * sizeof(uint32_t)));
++      float left = FLT_MAX, top = FLT_MAX, right = -FLT_MAX;
++      bool clip_space = true;
++      for (uint32_t i = 0; i < 3; ++i) {
++        float x = xenos::GpuSwap(vertices[i * 2], fetch.endian);
++        float y = xenos::GpuSwap(vertices[i * 2 + 1], fetch.endian);
++        clip_space &= std::abs(x) <= 1.001f && std::abs(y) <= 1.001f;
++        // Host pixels, with the half guest pixel offset taken back out.
++        x = ao2dc_viewport.TopLeftX +
++            (x * viewport_info.ndc_scale[0] + viewport_info.ndc_offset[0] + 1.0f) * 0.5f *
++                ao2dc_viewport.Width -
++            0.5f * float(draw_resolution_scale_x);
++        y = ao2dc_viewport.TopLeftY +
++            (1.0f - (y * viewport_info.ndc_scale[1] + viewport_info.ndc_offset[1])) * 0.5f *
++                ao2dc_viewport.Height -
++            0.5f * float(draw_resolution_scale_y);
++        left = std::min(left, x);
++        right = std::max(right, x);
++        top = std::min(top, y);
++      }
++      if (clip_space) {
++        ao2dc_fill_column = std::lround(left) == 0;
++        ao2dc_fill_row = std::lround(top) == 0;
++        LONG pitch = LONG(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch);
++        LONG scale = LONG(draw_resolution_scale_x);
++        if (std::lround(right) == (pitch - 80) * scale) {
++          D3D12_RECT trimmed = ao2dc_scissor;
++          trimmed.right = std::min(trimmed.right, LONG(std::lround(right)));
++          SetScissorRect(trimmed);
++          static bool logged = false;
++          if (!logged) {
++            logged = true;
++            REXGPU_INFO("AO2DC: trimmed a copy strip's spill at x={} (pitch {})",
++                        std::lround(right), pitch);
++          }
++        }
++      }
++    }
++  }
++
+   if (primitive_processing_result.index_buffer_type ==
+       PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
+     if (memexport_used) {
+@@ -3126,6 +3256,40 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+     }
+   }
+ 
++  // AO2DC: first column from the pixel to its right, first row from the one below.
++  if (ao2dc_fill_column || ao2dc_fill_row) {
++    const D3D12_RECT drawn = ff_scissor_;
++    for (uint32_t axis = 0; axis < 2; ++axis) {
++      if (!(axis ? ao2dc_fill_row : ao2dc_fill_column)) {
++        continue;
++      }
++      D3D12_VIEWPORT shifted = ao2dc_viewport;
++      D3D12_RECT edge = drawn;
++      if (axis) {
++        shifted.TopLeftY -= 0.5f * float(draw_resolution_scale_y);
++        edge.bottom = std::min(edge.bottom, LONG(draw_resolution_scale_y / 2));
++      } else {
++        shifted.TopLeftX -= 0.5f * float(draw_resolution_scale_x);
++        edge.right = std::min(edge.right, LONG(draw_resolution_scale_x / 2));
++      }
++      if (edge.right <= edge.left || edge.bottom <= edge.top) {
++        continue;
++      }
++      SetViewport(shifted);
++      SetScissorRect(edge);
++      if (primitive_processing_result.index_buffer_type ==
++          PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
++        deferred_command_list_.D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count,
++                                                1, 0, 0);
++      } else {
++        deferred_command_list_.D3DDrawIndexedInstanced(
++            primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
++      }
++    }
++    SetViewport(ao2dc_viewport);
++  }
++  SetScissorRect(ao2dc_scissor);
++
+   if (memexport_used) {
+     // Make sure this memexporting draw is ordered with other work using shared
+     // memory as a UAV.
+@@ -3707,6 +3871,55 @@ static void Ao2dcLogSmallResolve(RegisterFile& regs, uint32_t written_address,
+               regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL], regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR]);
+ }
+ 
++void D3D12CommandProcessor::Ao2dcMergeSmokeTileMap(uint32_t written_address,
++                                                   uint32_t written_length) {
++  // shortcut: 2x only, and the map is recognised by being the game's only 96x64 (80x44 padded)
++  // k_8_8_8_8 resolve.
++  if (!REXCVAR_GET(ao2dc_fix_scaled_smoke_tiles) ||
++      texture_cache_->draw_resolution_scale_x() != 2 ||
++      texture_cache_->draw_resolution_scale_y() != 2 ||
++      written_length != 96 * 64 * 4 || !ao2dc_merge_tile_map_pipeline_ ||
++      register_file_->Get<reg::RB_COPY_DEST_INFO>().copy_dest_format !=
++          xenos::ColorFormat::k_8_8_8_8 ||
++      register_file_->Get<reg::RB_COPY_DEST_PITCH>().copy_dest_height > 64) {
++    return;
++  }
++  ID3D12Resource* buffer = texture_cache_->GetCurrentScaledResolveBufferResource();
++  uint32_t scale_x = texture_cache_->draw_resolution_scale_x();
++  uint32_t scale_y = texture_cache_->draw_resolution_scale_y();
++  uint64_t buffer_base = uint64_t(texture_cache_->GetCurrentScaledResolveBufferIndexPublic()) << 30;
++  uint64_t scaled_address = uint64_t(written_address) * (scale_x * scale_y);
++  ui::d3d12::util::DescriptorCpuGpuHandlePair descriptor;
++  if (!buffer || scaled_address < buffer_base ||
++      !RequestOneUseSingleViewDescriptors(1, &descriptor)) {
++    return;
++  }
++  ui::d3d12::util::CreateBufferRawUAV(GetD3D12Provider().GetDevice(), descriptor.first, buffer,
++                                      written_length * scale_x * scale_y,
++                                      scaled_address - buffer_base);
++  texture_cache_->TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++  PushUAVBarrier(buffer);
++  SubmitBarriers();
++  SetExternalPipeline(ao2dc_merge_tile_map_pipeline_.Get());
++  deferred_command_list_.D3DSetComputeRootSignature(resolve_downscale_root_signature_.Get());
++  ResolveDownscaleConstants constants = {};
++  constants.scale_x = scale_x;
++  constants.scale_y = scale_y;
++  constants.tile_count = written_length / 4;  // Guest texels for this shader.
++  deferred_command_list_.D3DSetComputeRoot32BitConstants(
++      UINT(ResolveDownscaleRootParameter::kConstants), sizeof(constants) / sizeof(uint32_t),
++      &constants, 0);
++  deferred_command_list_.D3DSetComputeRootDescriptorTable(
++      UINT(ResolveDownscaleRootParameter::kDestination), descriptor.second);
++  deferred_command_list_.D3DDispatch((constants.tile_count + 63) / 64, 1, 1);
++  PushUAVBarrier(buffer);
++  static bool logged = false;
++  if (!logged) {
++    logged = true;
++    REXGPU_INFO("AO2DC: merging the smoke tile map samples");
++  }
++}
++
+ bool D3D12CommandProcessor::IssueCopy() {
+ #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
+   SCOPE_profile_cpu_f("gpu");
+@@ -3752,6 +3965,7 @@ bool D3D12CommandProcessor::IssueCopy() {
+     uint32_t written_address = 0, written_length = 0;
+     bool resolved = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
+                                                   written_address, written_length);
++    Ao2dcMergeSmokeTileMap(written_address, written_length);
+     Ao2dcSuppressSsao(*register_file_, *memory_, *shared_memory_, *texture_cache_, written_address,
+                       written_length);
+     Ao2dcLogSmallResolve(*register_file_, written_address, written_length);
+@@ -3793,6 +4007,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+                                      written_length)) {
+     return false;
+   }
++  Ao2dcMergeSmokeTileMap(written_address, written_length);
+   Ao2dcSuppressSsao(*register_file_, *memory_, *shared_memory_, *texture_cache_, written_address,
+                     written_length);
+   Ao2dcLogSmallResolve(*register_file_, written_address, written_length);
+@@ -4524,6 +4739,9 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
+         regs.Get<float>(XE_GPU_REG_RB_BLEND_BLUE),
+         regs.Get<float>(XE_GPU_REG_RB_BLEND_ALPHA),
+     };
++    if (ao2dc_blend_fix_draw_) {
++      blend_factor[3] = 1.0f / 32.0f;  // The guest's One / InvSrcAlpha doesn't use the constant.
++    }
+     // std::memcmp instead of != so in case of NaN, every draw won't be
+     // invalidating it.
+     ff_blend_factor_update_needed_ |=
+@@ -4659,6 +4877,12 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
+   if (rb_depth_info.depth_format == xenos::DepthRenderTargetFormat::kD24FS8) {
+     flags |= DxbcShaderTranslator::kSysFlag_DepthFloat24;
+   }
++  if (ao2dc_blend_fix_draw_) {
++    flags |= DxbcShaderTranslator::kSysFlag_Ao2dcUnscaledAlpha0;
++  }
++  if (ao2dc_snap_tiles_draw_) {
++    flags |= DxbcShaderTranslator::kSysFlag_Ao2dcSnapTiles;
++  }
+   // Alpha test.
+   xenos::CompareFunction alpha_test_function = rb_colorcontrol.alpha_test_enable
+                                                    ? rb_colorcontrol.alpha_func
+diff --git a/src/graphics/d3d12/pipeline_cache.cpp b/src/graphics/d3d12/pipeline_cache.cpp
+index 64433c9..30436e0 100644
+--- a/src/graphics/d3d12/pipeline_cache.cpp
++++ b/src/graphics/d3d12/pipeline_cache.cpp
+@@ -1597,6 +1597,9 @@ bool PipelineCache::GetCurrentStateDescription(
+         rt.blend_op_alpha = xenos::BlendOp::kAdd;
+       }
+     }
++    if (render_target_cache_.Ao2dcSnorm16BlendFix(regs, normalized_color_mask)) {
++      description_out.render_targets[0].src_blend_alpha = PipelineBlendFactor::kBlendFactor;
++    }
+   }
+   xenos::MsaaSamples host_msaa_samples = regs.Get<reg::RB_SURFACE_INFO>().msaa_samples;
+   if (edram_rov_used) {
+diff --git a/src/graphics/pipeline/render_target/cache.cpp b/src/graphics/pipeline/render_target/cache.cpp
+index 953c5fd..350af40 100644
+--- a/src/graphics/pipeline/render_target/cache.cpp
++++ b/src/graphics/pipeline/render_target/cache.cpp
+@@ -36,6 +36,8 @@ REXCVAR_DEFINE_BOOL(execute_unclipped_draw_vs_on_cpu_for_psi_render_backend, tru
+ 
+ REXCVAR_DEFINE_BOOL(snorm16_render_target_full_range, true, "GPU",
+                     "Use full range for SNORM16 render targets");
++REXCVAR_DEFINE_BOOL(ao2dc_snorm16_blend_fix, true, "GPU",
++                    "AO2DC (D3D12): blend with the unscaled alpha in full range SNORM16 targets");
+ 
+ REXCVAR_DEFINE_BOOL(direct_host_resolve, true, "GPU",
+                     "Resolve from host render targets directly to shared memory when possible")
+diff --git a/src/graphics/pipeline/shader/dxbc_translator.cpp b/src/graphics/pipeline/shader/dxbc_translator.cpp
+index 2c31a0e..be2c5c5 100644
+--- a/src/graphics/pipeline/shader/dxbc_translator.cpp
++++ b/src/graphics/pipeline/shader/dxbc_translator.cpp
+@@ -978,6 +978,17 @@ void DxbcShaderTranslator::CompleteVertexOrDomainShader() {
+            dxbc::Src::R(system_temp_position_, dxbc::Src::kWWWW),
+            dxbc::Src::R(system_temp_position_));
+ 
++  // AO2DC (ao2dc_fix_scaled_tile_seams): round the tile center to multiples of 8 guest pixels of
++  // the game's 1280x704 view (its tiles are 16x16 and their W is 1), so edges meet exactly.
++  a_.OpAnd(temp_x_dest, flags_src, dxbc::Src::LU(kSysFlag_Ao2dcSnapTiles));
++  a_.OpIf(true, temp_x_src);
++  a_.OpMul(dxbc::Dest::R(system_temp_position_, 0b0011), dxbc::Src::R(system_temp_position_),
++           dxbc::Src::LF(80.0f, 44.0f, 0.0f, 0.0f));
++  a_.OpRoundNE(dxbc::Dest::R(system_temp_position_, 0b0011), dxbc::Src::R(system_temp_position_));
++  a_.OpDiv(dxbc::Dest::R(system_temp_position_, 0b0011), dxbc::Src::R(system_temp_position_),
++           dxbc::Src::LF(80.0f, 44.0f, 1.0f, 1.0f));
++  a_.OpEndIf();
++
+   // Kill the primitive if needed - check if the shader wants to kill (bits
+   // 0:30 of the vertex kill register are not zero - using `and`, not abs or
+   // especially 0.0f comparison, to avoid potential denormal flushing).
+diff --git a/src/graphics/pipeline/shader/dxbc_translator_om.cpp b/src/graphics/pipeline/shader/dxbc_translator_om.cpp
+index b5904c2..ef0326e 100644
+--- a/src/graphics/pipeline/shader/dxbc_translator_om.cpp
++++ b/src/graphics/pipeline/shader/dxbc_translator_om.cpp
+@@ -1561,6 +1561,15 @@ void DxbcShaderTranslator::CompletePixelShader_WriteToRTVs() {
+              LoadSystemConstant(SystemConstants::Index::kColorExpBias,
+                                 offsetof(SystemConstants, color_exp_bias) + sizeof(float) * i,
+                                 dxbc::Src::kXXXX));
++    if (!i) {
++      // AO2DC (ao2dc_snorm16_blend_fix): give the blender the alpha without the 1/32.
++      a_.OpAnd(dxbc::Dest::R(gamma_temp, 0b0001), LoadFlagsSystemConstant(),
++               dxbc::Src::LU(kSysFlag_Ao2dcUnscaledAlpha0));
++      a_.OpIf(true, dxbc::Src::R(gamma_temp, dxbc::Src::kXXXX));
++      a_.OpMul(dxbc::Dest::R(system_temp_color, 0b1000), dxbc::Src::R(system_temp_color),
++               dxbc::Src::LF(32.0f));
++      a_.OpEndIf();
++    }
+     if (gamma_render_target_as_unorm8_) {
+       // Convert to gamma space - this is incorrect, since it must be done after
+       // blending on the Xbox 360, but this is just one of many blending issues
+diff --git b/src/graphics/shaders/ao2dc_merge_tile_map.cs.hlsl b/src/graphics/shaders/ao2dc_merge_tile_map.cs.hlsl
+new file mode 100644
+index 0000000..d1169e0
+--- /dev/null
++++ b/src/graphics/shaders/ao2dc_merge_tile_map.cs.hlsl
+@@ -0,0 +1,45 @@
++// AO2DC: the game's 80x44 smoke tile map (0 = none, 0.2 = thin, 1 = solid) is read by the vertex
++// shader with one point sample per tile. At resolution scale > 1 each entry has scale_x * scale_y
++// samples that each saw only part of the tile, so make them all equal, by the game's own rule:
++// solid only if every part is solid, otherwise thin if any part has smoke.
++//
++// Rewrites the scaled resolve buffer in place, 2x2 scale only. For 32 bpp it holds pairs of guest
++// texels as two rows of 4 host texels (checked against a capture: 14080 of 14080 samples), so the
++// samples of one guest texel are not next to each other.
++// Shares the resolve downscale root signature; only xe_downscale_tile_count (here: the number of
++// guest texels) is used.
++// Build: fxc /T cs_5_1 /Fh bytecode\d3d12_5_1\ao2dc_merge_tile_map_cs.h /Vn ao2dc_merge_tile_map_cs
++//        ao2dc_merge_tile_map.cs.hlsl
++
++cbuffer XeResolveDownscaleConstants : register(b0) {
++  uint xe_downscale_scale_x;
++  uint xe_downscale_scale_y;
++  uint xe_downscale_pixel_size_log2;
++  uint xe_downscale_tile_count;
++};
++
++RWByteAddressBuffer xe_resolve_dest : register(u0);
++
++[numthreads(64, 1, 1)]
++void main(uint3 id : SV_DispatchThreadID) {
++  if (id.x >= xe_downscale_tile_count) {
++    return;
++  }
++  uint first = (id.x >> 1u) * 32u + (id.x & 1u) * 8u;
++  uint4 addresses = first + uint4(0u, 4u, 16u, 20u);
++  uint4 low = 0xFFu;
++  uint4 high = 0u;
++  uint i;
++  for (i = 0u; i < 4u; ++i) {
++    // Per byte min and max; the byte order does not matter.
++    uint4 bytes = (xe_resolve_dest.Load(addresses[i]) >> uint4(0u, 8u, 16u, 24u)) & 0xFFu;
++    low = min(low, bytes);
++    high = max(high, bytes);
++  }
++  // 0x33 = 0.2, the thin level.
++  uint4 merged = (high == 0xFFu && low != 0xFFu) ? 0x33u : high;
++  uint result = merged.x | (merged.y << 8u) | (merged.z << 16u) | (merged.w << 24u);
++  for (i = 0u; i < 4u; ++i) {
++    xe_resolve_dest.Store(addresses[i], result);
++  }
++}
+diff --git b/src/graphics/shaders/bytecode/d3d12_5_1/ao2dc_merge_tile_map_cs.h b/src/graphics/shaders/bytecode/d3d12_5_1/ao2dc_merge_tile_map_cs.h
+new file mode 100644
+index 0000000..6e3c77c
+--- /dev/null
++++ b/src/graphics/shaders/bytecode/d3d12_5_1/ao2dc_merge_tile_map_cs.h
+@@ -0,0 +1,497 @@
++#if 0
++//
++// Generated by Microsoft (R) HLSL Shader Compiler 10.1
++//
++//
++// Buffer Definitions: 
++//
++// cbuffer XeResolveDownscaleConstants
++// {
++//
++//   uint xe_downscale_scale_x;         // Offset:    0 Size:     4 [unused]
++//   uint xe_downscale_scale_y;         // Offset:    4 Size:     4 [unused]
++//   uint xe_downscale_pixel_size_log2; // Offset:    8 Size:     4 [unused]
++//   uint xe_downscale_tile_count;      // Offset:   12 Size:     4
++//
++// }
++//
++//
++// Resource Bindings:
++//
++// Name                                 Type  Format         Dim      ID      HLSL Bind  Count
++// ------------------------------ ---------- ------- ----------- ------- -------------- ------
++// xe_resolve_dest                       UAV    byte         r/w      U0             u0      1 
++// XeResolveDownscaleConstants       cbuffer      NA          NA     CB0            cb0      1 
++//
++//
++//
++// Input signature:
++//
++// Name                 Index   Mask Register SysValue  Format   Used
++// -------------------- ----- ------ -------- -------- ------- ------
++// no Input
++//
++// Output signature:
++//
++// Name                 Index   Mask Register SysValue  Format   Used
++// -------------------- ----- ------ -------- -------- ------- ------
++// no Output
++cs_5_1
++dcl_globalFlags refactoringAllowed
++dcl_constantbuffer CB0[0:0][1], immediateIndexed, space=0
++dcl_uav_raw U0[0:0], space=0
++dcl_input vThreadID.x
++dcl_temps 6
++dcl_thread_group 64, 1, 1
++uge r0.x, vThreadID.x, CB0[0][0].w
++if_nz r0.x
++  ret 
++endif 
++ushr r0.x, vThreadID.x, l(1)
++bfi r0.y, l(1), l(3), vThreadID.x, l(0)
++imad r0.x, r0.x, l(32), r0.y
++iadd r0.xyzw, r0.xxxx, l(0, 4, 16, 20)
++mov r1.xyzw, l(255,255,255,255)
++mov r2.xyzw, l(0,0,0,0)
++mov r3.x, l(0)
++loop 
++  uge r3.z, r3.x, l(4)
++  breakc_nz r3.z
++  ineg r3.z, r3.x
++  ult r4.xyz, r3.xxxx, l(1, 2, 3, 0)
++  and r5.y, r3.z, r4.y
++  iadd r3.xy, r3.xxxx, l(1, -3, 0, 0)
++  movc r5.z, r4.y, l(0), r3.y
++  ieq r5.w, r4.z, l(0)
++  mov r5.x, r4.x
++  and r4.xyzw, r0.xyzw, r5.xyzw
++  or r3.yz, r4.yywy, r4.xxzx
++  or r3.y, r3.z, r3.y
++  ld_raw r4.x, r3.y, U0[0].xxxx
++  ushr r4.yzw, r4.xxxx, l(0, 8, 16, 24)
++  and r4.xyzw, r4.xyzw, l(255, 255, 255, 255)
++  umin r1.xyzw, r1.xyzw, r4.xyzw
++  umax r2.xyzw, r2.xyzw, r4.xyzw
++endloop 
++ieq r3.xyzw, r2.xyzw, l(255, 255, 255, 255)
++ine r1.xyzw, r1.xyzw, l(255, 255, 255, 255)
++and r1.xyzw, r1.xyzw, r3.xyzw
++movc r1.xyzw, r1.xyzw, l(51,51,51,51), r2.xyzw
++imad r1.x, r1.y, l(256), r1.x
++imad r1.x, r1.z, l(0x00010000), r1.x
++imad r1.x, r1.w, l(0x01000000), r1.x
++mov r1.y, l(0)
++loop 
++  uge r1.w, r1.y, l(4)
++  breakc_nz r1.w
++  ineg r1.w, r1.y
++  ult r2.xyz, r1.yyyy, l(1, 2, 3, 0)
++  and r3.y, r1.w, r2.y
++  iadd r1.yz, r1.yyyy, l(0, 1, -3, 0)
++  movc r3.z, r2.y, l(0), r1.z
++  ieq r3.w, r2.z, l(0)
++  mov r3.x, r2.x
++  and r2.xyzw, r0.xyzw, r3.xyzw
++  or r1.zw, r2.yyyw, r2.xxxz
++  or r1.z, r1.w, r1.z
++  store_raw U0[0].x, r1.z, r1.x
++endloop 
++ret 
++// Approximately 54 instruction slots used
++#endif
++
++const BYTE ao2dc_merge_tile_map_cs[] =
++{
++     68,  88,  66,  67,  31, 190, 
++    196, 230,  74, 150, 161, 245, 
++    186,  57, 196, 100, 152, 132, 
++    210,  56,   1,   0,   0,   0, 
++     48,   9,   0,   0,   5,   0, 
++      0,   0,  52,   0,   0,   0, 
++     96,   2,   0,   0, 112,   2, 
++      0,   0, 128,   2,   0,   0, 
++    148,   8,   0,   0,  82,  68, 
++     69,  70,  36,   2,   0,   0, 
++      1,   0,   0,   0, 184,   0, 
++      0,   0,   2,   0,   0,   0, 
++     60,   0,   0,   0,   1,   5, 
++     83,  67,   0,   5,   0,   0, 
++    250,   1,   0,   0,  19,  19, 
++     68,  37,  60,   0,   0,   0, 
++     24,   0,   0,   0,  40,   0, 
++      0,   0,  40,   0,   0,   0, 
++     36,   0,   0,   0,  12,   0, 
++      0,   0,   0,   0,   0,   0, 
++    140,   0,   0,   0,   8,   0, 
++      0,   0,   6,   0,   0,   0, 
++      1,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 156,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   1,   0, 
++      0,   0,   1,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0, 120, 101,  95, 114, 
++    101, 115, 111, 108, 118, 101, 
++     95, 100, 101, 115, 116,   0, 
++     88, 101,  82, 101, 115, 111, 
++    108, 118, 101,  68, 111, 119, 
++    110, 115,  99,  97, 108, 101, 
++     67, 111, 110, 115, 116,  97, 
++    110, 116, 115,   0, 156,   0, 
++      0,   0,   4,   0,   0,   0, 
++    208,   0,   0,   0,  16,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0, 112,   1, 
++      0,   0,   0,   0,   0,   0, 
++      4,   0,   0,   0,   0,   0, 
++      0,   0, 140,   1,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 176,   1,   0,   0, 
++      4,   0,   0,   0,   4,   0, 
++      0,   0,   0,   0,   0,   0, 
++    140,   1,   0,   0,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    197,   1,   0,   0,   8,   0, 
++      0,   0,   4,   0,   0,   0, 
++      0,   0,   0,   0, 140,   1, 
++      0,   0,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 255, 255, 255, 255, 
++      0,   0,   0,   0, 226,   1, 
++      0,   0,  12,   0,   0,   0, 
++      4,   0,   0,   0,   2,   0, 
++      0,   0, 140,   1,   0,   0, 
++      0,   0,   0,   0, 255, 255, 
++    255, 255,   0,   0,   0,   0, 
++    255, 255, 255, 255,   0,   0, 
++      0,   0, 120, 101,  95, 100, 
++    111, 119, 110, 115,  99,  97, 
++    108, 101,  95, 115,  99,  97, 
++    108, 101,  95, 120,   0, 100, 
++    119, 111, 114, 100,   0, 171, 
++      0,   0,  19,   0,   1,   0, 
++      1,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0, 133,   1,   0,   0, 
++    120, 101,  95, 100, 111, 119, 
++    110, 115,  99,  97, 108, 101, 
++     95, 115,  99,  97, 108, 101, 
++     95, 121,   0, 120, 101,  95, 
++    100, 111, 119, 110, 115,  99, 
++     97, 108, 101,  95, 112, 105, 
++    120, 101, 108,  95, 115, 105, 
++    122, 101,  95, 108, 111, 103, 
++     50,   0, 120, 101,  95, 100, 
++    111, 119, 110, 115,  99,  97, 
++    108, 101,  95, 116, 105, 108, 
++    101,  95,  99, 111, 117, 110, 
++    116,   0,  77, 105,  99, 114, 
++    111, 115, 111, 102, 116,  32, 
++     40,  82,  41,  32,  72,  76, 
++     83,  76,  32,  83, 104,  97, 
++    100, 101, 114,  32,  67, 111, 
++    109, 112, 105, 108, 101, 114, 
++     32,  49,  48,  46,  49,   0, 
++    171, 171,  73,  83,  71,  78, 
++      8,   0,   0,   0,   0,   0, 
++      0,   0,   8,   0,   0,   0, 
++     79,  83,  71,  78,   8,   0, 
++      0,   0,   0,   0,   0,   0, 
++      8,   0,   0,   0,  83,  72, 
++     69,  88,  12,   6,   0,   0, 
++     81,   0,   5,   0, 131,   1, 
++      0,   0, 106,   8,   0,   1, 
++     89,   0,   0,   7,  70, 142, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      0,   0,   0,   0, 157,   0, 
++      0,   6,  70, 238,  49,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  95,   0, 
++      0,   2,  18,   0,   2,   0, 
++    104,   0,   0,   2,   6,   0, 
++      0,   0, 155,   0,   0,   4, 
++     64,   0,   0,   0,   1,   0, 
++      0,   0,   1,   0,   0,   0, 
++     80,   0,   0,   8,  18,   0, 
++     16,   0,   0,   0,   0,   0, 
++     10,   0,   2,   0,  58, 128, 
++     48,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,  31,   0,   4,   3, 
++     10,   0,  16,   0,   0,   0, 
++      0,   0,  62,   0,   0,   1, 
++     21,   0,   0,   1,  85,   0, 
++      0,   6,  18,   0,  16,   0, 
++      0,   0,   0,   0,  10,   0, 
++      2,   0,   1,  64,   0,   0, 
++      1,   0,   0,   0, 140,   0, 
++      0,  10,  34,   0,  16,   0, 
++      0,   0,   0,   0,   1,  64, 
++      0,   0,   1,   0,   0,   0, 
++      1,  64,   0,   0,   3,   0, 
++      0,   0,  10,   0,   2,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,   0,  35,   0,   0,   9, 
++     18,   0,  16,   0,   0,   0, 
++      0,   0,  10,   0,  16,   0, 
++      0,   0,   0,   0,   1,  64, 
++      0,   0,  32,   0,   0,   0, 
++     26,   0,  16,   0,   0,   0, 
++      0,   0,  30,   0,   0,  10, 
++    242,   0,  16,   0,   0,   0, 
++      0,   0,   6,   0,  16,   0, 
++      0,   0,   0,   0,   2,  64, 
++      0,   0,   0,   0,   0,   0, 
++      4,   0,   0,   0,  16,   0, 
++      0,   0,  20,   0,   0,   0, 
++     54,   0,   0,   8, 242,   0, 
++     16,   0,   1,   0,   0,   0, 
++      2,  64,   0,   0, 255,   0, 
++      0,   0, 255,   0,   0,   0, 
++    255,   0,   0,   0, 255,   0, 
++      0,   0,  54,   0,   0,   8, 
++    242,   0,  16,   0,   2,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,  54,   0, 
++      0,   5,  18,   0,  16,   0, 
++      3,   0,   0,   0,   1,  64, 
++      0,   0,   0,   0,   0,   0, 
++     48,   0,   0,   1,  80,   0, 
++      0,   7,  66,   0,  16,   0, 
++      3,   0,   0,   0,  10,   0, 
++     16,   0,   3,   0,   0,   0, 
++      1,  64,   0,   0,   4,   0, 
++      0,   0,   3,   0,   4,   3, 
++     42,   0,  16,   0,   3,   0, 
++      0,   0,  40,   0,   0,   5, 
++     66,   0,  16,   0,   3,   0, 
++      0,   0,  10,   0,  16,   0, 
++      3,   0,   0,   0,  79,   0, 
++      0,  10, 114,   0,  16,   0, 
++      4,   0,   0,   0,   6,   0, 
++     16,   0,   3,   0,   0,   0, 
++      2,  64,   0,   0,   1,   0, 
++      0,   0,   2,   0,   0,   0, 
++      3,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   7, 
++     34,   0,  16,   0,   5,   0, 
++      0,   0,  42,   0,  16,   0, 
++      3,   0,   0,   0,  26,   0, 
++     16,   0,   4,   0,   0,   0, 
++     30,   0,   0,  10,  50,   0, 
++     16,   0,   3,   0,   0,   0, 
++      6,   0,  16,   0,   3,   0, 
++      0,   0,   2,  64,   0,   0, 
++      1,   0,   0,   0, 253, 255, 
++    255, 255,   0,   0,   0,   0, 
++      0,   0,   0,   0,  55,   0, 
++      0,   9,  66,   0,  16,   0, 
++      5,   0,   0,   0,  26,   0, 
++     16,   0,   4,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,   0,  26,   0,  16,   0, 
++      3,   0,   0,   0,  32,   0, 
++      0,   7, 130,   0,  16,   0, 
++      5,   0,   0,   0,  42,   0, 
++     16,   0,   4,   0,   0,   0, 
++      1,  64,   0,   0,   0,   0, 
++      0,   0,  54,   0,   0,   5, 
++     18,   0,  16,   0,   5,   0, 
++      0,   0,  10,   0,  16,   0, 
++      4,   0,   0,   0,   1,   0, 
++      0,   7, 242,   0,  16,   0, 
++      4,   0,   0,   0,  70,  14, 
++     16,   0,   0,   0,   0,   0, 
++     70,  14,  16,   0,   5,   0, 
++      0,   0,  60,   0,   0,   7, 
++     98,   0,  16,   0,   3,   0, 
++      0,   0,  86,   7,  16,   0, 
++      4,   0,   0,   0,   6,   2, 
++     16,   0,   4,   0,   0,   0, 
++     60,   0,   0,   7,  34,   0, 
++     16,   0,   3,   0,   0,   0, 
++     42,   0,  16,   0,   3,   0, 
++      0,   0,  26,   0,  16,   0, 
++      3,   0,   0,   0, 165,   0, 
++      0,   8,  18,   0,  16,   0, 
++      4,   0,   0,   0,  26,   0, 
++     16,   0,   3,   0,   0,   0, 
++      6, 224,  33,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     85,   0,   0,  10, 226,   0, 
++     16,   0,   4,   0,   0,   0, 
++      6,   0,  16,   0,   4,   0, 
++      0,   0,   2,  64,   0,   0, 
++      0,   0,   0,   0,   8,   0, 
++      0,   0,  16,   0,   0,   0, 
++     24,   0,   0,   0,   1,   0, 
++      0,  10, 242,   0,  16,   0, 
++      4,   0,   0,   0,  70,  14, 
++     16,   0,   4,   0,   0,   0, 
++      2,  64,   0,   0, 255,   0, 
++      0,   0, 255,   0,   0,   0, 
++    255,   0,   0,   0, 255,   0, 
++      0,   0,  84,   0,   0,   7, 
++    242,   0,  16,   0,   1,   0, 
++      0,   0,  70,  14,  16,   0, 
++      1,   0,   0,   0,  70,  14, 
++     16,   0,   4,   0,   0,   0, 
++     83,   0,   0,   7, 242,   0, 
++     16,   0,   2,   0,   0,   0, 
++     70,  14,  16,   0,   2,   0, 
++      0,   0,  70,  14,  16,   0, 
++      4,   0,   0,   0,  22,   0, 
++      0,   1,  32,   0,   0,  10, 
++    242,   0,  16,   0,   3,   0, 
++      0,   0,  70,  14,  16,   0, 
++      2,   0,   0,   0,   2,  64, 
++      0,   0, 255,   0,   0,   0, 
++    255,   0,   0,   0, 255,   0, 
++      0,   0, 255,   0,   0,   0, 
++     39,   0,   0,  10, 242,   0, 
++     16,   0,   1,   0,   0,   0, 
++     70,  14,  16,   0,   1,   0, 
++      0,   0,   2,  64,   0,   0, 
++    255,   0,   0,   0, 255,   0, 
++      0,   0, 255,   0,   0,   0, 
++    255,   0,   0,   0,   1,   0, 
++      0,   7, 242,   0,  16,   0, 
++      1,   0,   0,   0,  70,  14, 
++     16,   0,   1,   0,   0,   0, 
++     70,  14,  16,   0,   3,   0, 
++      0,   0,  55,   0,   0,  12, 
++    242,   0,  16,   0,   1,   0, 
++      0,   0,  70,  14,  16,   0, 
++      1,   0,   0,   0,   2,  64, 
++      0,   0,  51,   0,   0,   0, 
++     51,   0,   0,   0,  51,   0, 
++      0,   0,  51,   0,   0,   0, 
++     70,  14,  16,   0,   2,   0, 
++      0,   0,  35,   0,   0,   9, 
++     18,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   0,   1,   0,   0, 
++     10,   0,  16,   0,   1,   0, 
++      0,   0,  35,   0,   0,   9, 
++     18,   0,  16,   0,   1,   0, 
++      0,   0,  42,   0,  16,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   0,   0,   1,   0, 
++     10,   0,  16,   0,   1,   0, 
++      0,   0,  35,   0,   0,   9, 
++     18,   0,  16,   0,   1,   0, 
++      0,   0,  58,   0,  16,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   0,   0,   0,   1, 
++     10,   0,  16,   0,   1,   0, 
++      0,   0,  54,   0,   0,   5, 
++     34,   0,  16,   0,   1,   0, 
++      0,   0,   1,  64,   0,   0, 
++      0,   0,   0,   0,  48,   0, 
++      0,   1,  80,   0,   0,   7, 
++    130,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      1,   0,   0,   0,   1,  64, 
++      0,   0,   4,   0,   0,   0, 
++      3,   0,   4,   3,  58,   0, 
++     16,   0,   1,   0,   0,   0, 
++     40,   0,   0,   5, 130,   0, 
++     16,   0,   1,   0,   0,   0, 
++     26,   0,  16,   0,   1,   0, 
++      0,   0,  79,   0,   0,  10, 
++    114,   0,  16,   0,   2,   0, 
++      0,   0,  86,   5,  16,   0, 
++      1,   0,   0,   0,   2,  64, 
++      0,   0,   1,   0,   0,   0, 
++      2,   0,   0,   0,   3,   0, 
++      0,   0,   0,   0,   0,   0, 
++      1,   0,   0,   7,  34,   0, 
++     16,   0,   3,   0,   0,   0, 
++     58,   0,  16,   0,   1,   0, 
++      0,   0,  26,   0,  16,   0, 
++      2,   0,   0,   0,  30,   0, 
++      0,  10,  98,   0,  16,   0, 
++      1,   0,   0,   0,  86,   5, 
++     16,   0,   1,   0,   0,   0, 
++      2,  64,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++    253, 255, 255, 255,   0,   0, 
++      0,   0,  55,   0,   0,   9, 
++     66,   0,  16,   0,   3,   0, 
++      0,   0,  26,   0,  16,   0, 
++      2,   0,   0,   0,   1,  64, 
++      0,   0,   0,   0,   0,   0, 
++     42,   0,  16,   0,   1,   0, 
++      0,   0,  32,   0,   0,   7, 
++    130,   0,  16,   0,   3,   0, 
++      0,   0,  42,   0,  16,   0, 
++      2,   0,   0,   0,   1,  64, 
++      0,   0,   0,   0,   0,   0, 
++     54,   0,   0,   5,  18,   0, 
++     16,   0,   3,   0,   0,   0, 
++     10,   0,  16,   0,   2,   0, 
++      0,   0,   1,   0,   0,   7, 
++    242,   0,  16,   0,   2,   0, 
++      0,   0,  70,  14,  16,   0, 
++      0,   0,   0,   0,  70,  14, 
++     16,   0,   3,   0,   0,   0, 
++     60,   0,   0,   7, 194,   0, 
++     16,   0,   1,   0,   0,   0, 
++     86,  13,  16,   0,   2,   0, 
++      0,   0,   6,   8,  16,   0, 
++      2,   0,   0,   0,  60,   0, 
++      0,   7,  66,   0,  16,   0, 
++      1,   0,   0,   0,  58,   0, 
++     16,   0,   1,   0,   0,   0, 
++     42,   0,  16,   0,   1,   0, 
++      0,   0, 166,   0,   0,   8, 
++     18, 224,  33,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++     42,   0,  16,   0,   1,   0, 
++      0,   0,  10,   0,  16,   0, 
++      1,   0,   0,   0,  22,   0, 
++      0,   1,  62,   0,   0,   1, 
++     83,  84,  65,  84, 148,   0, 
++      0,   0,  54,   0,   0,   0, 
++      6,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      0,   0,   0,   0,  13,   0, 
++      0,   0,  19,   0,   0,   0, 
++      2,   0,   0,   0,   3,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      6,   0,   0,   0,   3,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   0,   0,   0,   0, 
++      0,   0,   1,   0,   0,   0
++};

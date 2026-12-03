@@ -96,6 +96,10 @@ dlc\9DDFDADC8879D83BEE746E3C54945866E095576745
 
    GitHub's own "Source code (zip)" download does **not** include the SDK. Use the build kit or a
    clone instead.
+
+   **Known issue:** the repository does not yet record the SDK revision for the submodule, so a
+   clone (even with `--recursive`) currently comes without the SDK and the build stops because the
+   SDK is missing. Use the build kit until this is fixed.
 2. Put your dump in `assets\` (above).
 3. Double-click `build_from_dump.bat`, or run it from a Command Prompt in the repository folder.
 
@@ -108,12 +112,14 @@ The script:
 3. finds Visual Studio (via `vswhere`), LLVM/Clang, CMake, Ninja and Git;
 4. fetches the SDK submodule if it is missing;
 5. configures the project (`cmake --preset win-amd64-release -DREXGLUE_ENABLE_FIDELITYFX=ON`, which also
-   downloads the FidelityFX SDK for the optional FSR upscaler), which also applies the local SDK
+   downloads the FidelityFX SDK for the optional FSR upscaler; the preset builds both renderers,
+   D3D12 and the optional Vulkan, from sources inside the SDK), which also applies the local SDK
    fixes in `thirdparty\patches\`, then runs the recompiler (`ao2dc_codegen`). This writes the
    generated C++ into `generated\`, which is never committed;
 6. configures again (the module targets exist only after code generation) and compiles;
 7. checks that `out\build\win-amd64-release\` holds `ArmyOfTwoTDC X360 Recomp.exe`,
-   `ao2dc_AO4_Main.dll`, `ao2dc_Engine_BuildInfo.dll`, `rexruntime.dll` and `rexgpu-xenos.dll`.
+   `ao2dc_AO4_Main.dll`, `ao2dc_Engine_BuildInfo.dll`, `rexruntime.dll` and `rexgpu-xenos.dll`,
+   and that the build includes the Vulkan renderer.
 
 Each stage prints a clear error if it fails. Running the script again later only rebuilds what
 changed.
@@ -138,6 +144,9 @@ Run `out\build\win-amd64-release\ArmyOfTwoTDC X360 Recomp.exe`. It finds the pro
 shader cache to `cache\` and settings to `settings\hardware.toml`, all inside the project. Press
 `F4` in game for settings. With Title Update 1 built in, the game mounts the package from
 `title_update\` as `UPDATE:`; DLC from `dlc\` shows up in game after the first start.
+
+The game starts with D3D12. The build also contains the optional Vulkan renderer: put
+`gpu_backend = "vulkan"` in `settings\hardware.toml` and restart (README, "Renderers").
 
 The log is written to `logs\ui2.log` relative to the folder you start the game from, so start it
 from the build folder:
@@ -169,5 +178,73 @@ cd /d out\build\win-amd64-release
   needed.
 - **"clang not found" or "Visual Studio not found":** install the prerequisites above, then open a
   new Command Prompt.
-- **Failed to apply SDK patch:** the SDK submodule is not at the pinned commit. Run
-  `git submodule update --init --recursive`.
+- **Failed to apply SDK patch:** the SDK in `thirdparty\rexglue-sdk` is not the unpatched SDK the
+  patches expect: it was patched by an older version of this project, or a patch file was added
+  or removed since it was patched. Restore an unpatched SDK as described in the next item, then
+  configure again.
+- **Adding or removing an SDK patch (for example to undo one fix):** deleting a file from
+  `thirdparty\patches\` does **not** undo it in an SDK that was already patched, and adding one
+  makes configure stop with "Failed to apply SDK patch". The patches are only applied to an
+  unpatched SDK. So:
+  1. Add or remove the file in `thirdparty\patches\`.
+  2. Put back an unpatched SDK, the way that matches how you got it:
+     - **Build kit (the SDK folder has no `.git`):** delete `thirdparty\rexglue-sdk` and extract
+       that folder from the kit zip again. This also removes the files the patches created and
+       the `.ao2dc_patches_applied` stamp. It deletes **everything** in that folder, including any
+       SDK edits or files of your own: copy those out first.
+     - **Git checkout of the SDK:** first make sure the SDK is its own checkout. This command must
+       print the path of the `thirdparty/rexglue-sdk` folder itself:
+
+       ```
+       git -C thirdparty/rexglue-sdk rev-parse --show-toplevel
+       ```
+
+       If it prints the project folder instead, the SDK is a plain copy: use the build kit way
+       above and do **not** run the commands below (in the project repository they would delete
+       the whole SDK folder). Then:
+
+       a. **Preview** what is changed in the SDK:
+
+          ```
+          git -C thirdparty/rexglue-sdk status --short --untracked-files=all
+          ```
+
+          Lines starting with `M` are tracked files changed by the patches, and by you if you
+          edited the SDK. Lines starting with `??` are untracked files.
+       b. **Back up first (required).** Step c discards every change to tracked files in
+          `include`, `src` and `resources`, your own edits included. Save them all to one file
+          outside the SDK (run it in the Command Prompt; PowerShell's `>` writes a format `git
+          apply` cannot read):
+
+          ```
+          git -C thirdparty/rexglue-sdk diff > "%USERPROFILE%\rexglue-sdk-before-restore.diff"
+          ```
+
+          The file holds the patch changes and your edits; to get your edits back later, take
+          your own parts from it. It does not hold untracked files; those are not touched by
+          step c (see d for the four that are deleted).
+       c. **Restore the tracked files** (this is the destructive step: the changes listed as `M`
+          under these folders are lost unless backed up in b):
+
+          ```
+          git -C thirdparty/rexglue-sdk checkout -- include src resources
+          ```
+
+       d. **Delete only the files the patches created** (0010 and 0014) and the stamp. Preview,
+          then delete:
+
+          ```
+          git -C thirdparty/rexglue-sdk clean -n -- .ao2dc_patches_applied include/rex/audio/xma/ao2dc_life.h include/rex/system/xam/save_gate.h src/audio/ao2dc_xma_life.inc
+          git -C thirdparty/rexglue-sdk clean -f -- .ao2dc_patches_applied include/rex/audio/xma/ao2dc_life.h include/rex/system/xam/save_gate.h src/audio/ao2dc_xma_life.inc
+          ```
+
+          `git clean` only removes untracked files, and only these four paths are named, so
+          other untracked files (even inside `include` or `src`) stay. If you edited one of these
+          four files, copy it first: it is deleted.
+
+       Nothing outside `include`, `src` and `resources` is changed, apart from the stamp.
+  3. Configure and build again; the current set of patches is applied.
+
+  Do not keep an old `.ao2dc_patches_applied` file in a restored SDK: if the patch set did not
+  change, configure then skips patching and builds the unpatched SDK. Most fixes can instead be
+  turned off with their setting (see README), which needs no rebuild.

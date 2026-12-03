@@ -71,9 +71,11 @@ foreach(patch IN LISTS AO2DC_SDK_PATCHES)
         ERROR_VARIABLE apply_error)
     if(NOT apply_result EQUAL 0)
         message(FATAL_ERROR "Failed to apply SDK patch ${patch_name}:\n${apply_error}\n"
-            "If thirdparty/rexglue-sdk was patched by an older version of this project, restore it "
-            "(git -C thirdparty/rexglue-sdk checkout . , or extract the kit's SDK folder again), "
-            "then configure again.")
+            "thirdparty/rexglue-sdk is probably already patched (by an older version of this "
+            "project, or before a patch file was added or removed). Restore an unpatched SDK as "
+            "described in BUILDING.md, Troubleshooting, \"Adding or removing an SDK patch\" (build "
+            "kit: extract the SDK folder again; git checkout: preview first, the restore discards "
+            "changes), then configure again.")
     endif()
     message(STATUS "Applied SDK patch: ${patch_name}")
 endforeach()

@@ -1,0 +1,198 @@
+diff --git a/include/rex/graphics/command_processor.h b/include/rex/graphics/command_processor.h
+index cd58358..1c5646c 100644
+--- a/include/rex/graphics/command_processor.h
++++ b/include/rex/graphics/command_processor.h
+@@ -179,8 +179,12 @@ class CommandProcessor {
+   struct DeferredGuestWrite {
+     uint32_t address;
+     uint32_t value;  // Already in guest byte order.
++    // Queue order number (deferred_guest_write_seq_ when queued), to place GPU results that
++    // complete later in front of the writes made after them.
++    uint64_t seq = 0;
+   };
+   std::vector<DeferredGuestWrite> deferred_guest_writes_;
++  uint64_t deferred_guest_write_seq_ = 0;
+   // Writes a fence value now, or queues it behind pending GPU writes.
+   void WriteGuestFenceValue(uint32_t address, uint32_t value);
+   // Writes a value now, or queues it behind already queued fence writes so the guest sees the
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+index cf84a22..0505562 100644
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -422,6 +422,9 @@ class D3D12CommandProcessor : public CommandProcessor {
+   uint64_t NormalizeOcclusionSamples(uint64_t samples) const;
+   void WriteGuestOcclusionResult(xenos::xe_gpu_depth_sample_counts* sample_counts,
+                                  uint64_t samples);
++  // AO2DC (ao2dc_async_occlusion_queries): writes the results of ended queries whose submission has
++  // completed (waiting for all of them if await is set); returns whether none are pending.
++  bool ResolvePendingOcclusionQueries(bool await);
+   void InvalidateAllVertexBufferResidency();
+   void InvalidateVertexBufferResidency(uint32_t vfetch_index);
+   void InvalidateVertexBufferResidencyRange(uint32_t first_vfetch, uint32_t last_vfetch);
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index 5d50f34..11417f3 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -666,7 +666,7 @@ void CommandProcessor::WriteGuestFenceValue(uint32_t address, uint32_t value) {
+     if (!deferred_guest_writes_.empty() || !PollGuestMemoryWrites()) {
+       DrainDeferredGuestWrites(false);
+       if (!deferred_guest_writes_.empty() || !PollGuestMemoryWrites()) {
+-        deferred_guest_writes_.push_back({address, value});
++        deferred_guest_writes_.push_back({address, value, ++deferred_guest_write_seq_});
+         return;
+       }
+     }
+@@ -682,7 +682,7 @@ void CommandProcessor::WriteGuestMemoryOrdered(uint32_t address, uint32_t value)
+   if (!deferred_guest_writes_.empty()) {
+     DrainDeferredGuestWrites(false);
+     if (!deferred_guest_writes_.empty()) {
+-      deferred_guest_writes_.push_back({address, value});
++      deferred_guest_writes_.push_back({address, value, ++deferred_guest_write_seq_});
+       return;
+     }
+   }
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index c5c346a..933e89a 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -41,6 +41,10 @@
+ #include <string>
+ 
+ REXCVAR_DECLARE(bool, ao2dc_defer_fence_writes);
++REXCVAR_DEFINE_BOOL(ao2dc_async_occlusion_queries, true, "GPU/D3D12",
++                    "AO2DC: deliver occlusion query results (sun flares) when the GPU has finished "
++                    "the query, like the console does, instead of ending the submission and "
++                    "waiting for the GPU at every query end");
+ REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+@@ -2120,6 +2124,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+     uint64_t stalls_before = ao2dc_perf_.memexport_flush_stalls;
+     // With deferred fence writes the fence guarding the results waits for them instead.
+     ApplyMemexportReadbacks(!REXCVAR_GET(ao2dc_defer_fence_writes));
++    ResolvePendingOcclusionQueries(false);
+     DrainDeferredGuestWrites(false);
+     ao2dc_perf_.memexport_swap_stalls += ao2dc_perf_.memexport_flush_stalls - stalls_before;
+   }
+@@ -3302,6 +3307,20 @@ bool D3D12CommandProcessor::QueueMemexportReadback(uint32_t total_size) {
+   return true;
+ }
+ 
++namespace {
++// AO2DC: ended queries whose results are written to guest memory once their submission has
++// completed. Command processor thread only.
++struct PendingOcclusionQuery {
++  uint64_t submission;
++  uint32_t host_index;
++  uint32_t sample_count_address;
++  // deferred_guest_write_seq_ when the query ended: queued writes with a higher number come after
++  // it in command order.
++  uint64_t write_seq_at_end;
++};
++thread_local std::deque<PendingOcclusionQuery> pending_occlusion_queries_;
++}  // namespace
++
+ void D3D12CommandProcessor::ApplyMemexportReadbacks(bool await) {
+   if (memexport_pending_.empty()) {
+     return;
+@@ -3340,11 +3359,13 @@ void D3D12CommandProcessor::ApplyMemexportReadbacks(bool await) {
+ 
+ void D3D12CommandProcessor::FlushGuestMemoryWrites() {
+   ApplyMemexportReadbacks(true);
++  ResolvePendingOcclusionQueries(true);
+ }
+ 
+ bool D3D12CommandProcessor::PollGuestMemoryWrites() {
+   ApplyMemexportReadbacks(false);
+-  return memexport_pending_.empty();
++  const bool queries_done = ResolvePendingOcclusionQueries(false);
++  return memexport_pending_.empty() && queries_done;
+ }
+ 
+ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_size) {
+@@ -5797,10 +5818,70 @@ bool D3D12CommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out)
+     occlusion_query_cursor_ = 0;
+   }
+   host_index_out = occlusion_query_cursor_++;
++  // The readback slot must not be overwritten before its pending result has been read.
++  for (const PendingOcclusionQuery& query : pending_occlusion_queries_) {
++    if (query.host_index == host_index_out) {
++      ResolvePendingOcclusionQueries(true);
++      break;
++    }
++  }
+   return true;
+ }
+ 
++bool D3D12CommandProcessor::ResolvePendingOcclusionQueries(bool await) {
++  if (pending_occlusion_queries_.empty()) {
++    return true;
++  }
++  if (await) {
++    CheckSubmissionFence(pending_occlusion_queries_.back().submission);
++  } else {
++    CheckSubmissionFence(0);
++  }
++  while (!pending_occlusion_queries_.empty() &&
++         pending_occlusion_queries_.front().submission <= submission_completed_) {
++    const PendingOcclusionQuery query = pending_occlusion_queries_.front();
++    pending_occlusion_queries_.pop_front();
++    if (!occlusion_query_readback_mapping_) {
++      continue;
++    }
++    xenos::xe_gpu_depth_sample_counts result;
++    const uint64_t samples =
++        NormalizeOcclusionSamples(occlusion_query_readback_mapping_[query.host_index]);
++    WriteGuestOcclusionResult(&result, samples);
++    if (REXCVAR_GET(ao2dc_occlusion_log)) {
++      static uint64_t resolved = 0, min_samples = UINT64_MAX, max_samples = 0;
++      ++resolved;
++      min_samples = std::min(min_samples, samples);
++      max_samples = std::max(max_samples, samples);
++      if (!(resolved % 300)) {
++        REXGPU_INFO("AO2DC occlusion: {} async results delivered, samples {}..{} (last 300)",
++                    resolved, min_samples, max_samples);
++        min_samples = UINT64_MAX;
++        max_samples = 0;
++      }
++    }
++    const auto* dwords = reinterpret_cast<const uint32_t*>(&result);
++    // In command order: in front of the queued writes made after the query ended, behind the
++    // ones made before it.
++    auto position = std::find_if(
++        deferred_guest_writes_.begin(), deferred_guest_writes_.end(),
++        [&](const DeferredGuestWrite& write) { return write.seq > query.write_seq_at_end; });
++    for (uint32_t i = 0; i < sizeof(result) / sizeof(uint32_t); ++i) {
++      uint32_t address = query.sample_count_address + i * sizeof(uint32_t);
++      if (position != deferred_guest_writes_.begin()) {
++        position = deferred_guest_writes_.insert(
++                       position, {address, dwords[i], query.write_seq_at_end}) +
++                   1;
++      } else {
++        memory::store(memory_->TranslatePhysical(address), dwords[i]);
++      }
++    }
++  }
++  return pending_occlusion_queries_.empty();
++}
++
+ void D3D12CommandProcessor::DisableHostOcclusionQueries() {
++  ResolvePendingOcclusionQueries(true);
+   if (active_occlusion_query_.valid && occlusion_query_heap_) {
+     uint32_t host_index = active_occlusion_query_.host_index;
+     // Clear before EndSubmission to prevent the EndSubmission safety net from issuing a second
+@@ -5865,6 +5946,14 @@ bool D3D12CommandProcessor::EndGuestOcclusionQuery(
+       occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, host_index, 1,
+       occlusion_query_readback_.Get(), sizeof(uint64_t) * host_index);
+ 
++  if (REXCVAR_GET(ao2dc_async_occlusion_queries)) {
++    // The guest's end marker (0xFFFFFEED) stays in place until the result is written, which is
++    // how it tells that the query has not finished yet.
++    pending_occlusion_queries_.push_back(
++        {submission_current_, host_index, sample_count_address, deferred_guest_write_seq_});
++    return true;
++  }
++
+   if (!EndSubmission(false)) {
+     return false;
+   }

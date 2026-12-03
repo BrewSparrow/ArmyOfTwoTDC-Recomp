@@ -1,0 +1,52 @@
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index fe972b9..62cb5ca 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -57,6 +57,8 @@ REXCVAR_DECLARE(bool, ao2dc_memexport_wait_newest_only);
+ REXCVAR_DECLARE(bool, ao2dc_readback_min_max_tiles);
+ REXCVAR_DECLARE(bool, ao2dc_readback_or_tile_flags);
+ REXCVAR_DECLARE(bool, ao2dc_readback_fill_shared_memory);
++REXCVAR_DECLARE(std::string, readback_resolve_formats);
++REXCVAR_DECLARE(int32_t, readback_resolve_small_bytes);
+ 
+ // Legacy backend compatibility aliases for shared readback controls.
+ REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
+@@ -4593,7 +4595,37 @@ bool VulkanCommandProcessor::IssueCopy() {
+   }
+ 
+   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
+-  if (readback_mode == ReadbackResolveMode::kDisabled) {
++  // AO2DC: read back only resolves to the listed destination formats (readback_resolve_formats,
++  // comma-separated xenos::TextureFormat numbers) and small ones, as on D3D12. Reading back every
++  // resolve made Vulkan wait for the GPU many times per frame.
++  bool format_wanted = true;
++  const std::string& formats = REXCVAR_GET(readback_resolve_formats);
++  if (!formats.empty()) {
++    reg::RB_COPY_DEST_INFO dest_info = register_file_->Get<reg::RB_COPY_DEST_INFO>();
++    uint32_t format = uint32_t(dest_info.copy_dest_format);
++    format_wanted = false;
++    for (size_t pos = 0; pos < formats.size();) {
++      size_t comma = formats.find(',', pos);
++      std::string token =
++          formats.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
++      if (!token.empty() && uint32_t(std::strtoul(token.c_str(), nullptr, 10)) == format) {
++        format_wanted = true;
++        break;
++      }
++      if (comma == std::string::npos) {
++        break;
++      }
++      pos = comma + 1;
++    }
++    if (!format_wanted && REXCVAR_GET(readback_resolve_small_bytes) > 0) {
++      const FormatInfo* info = FormatInfo::Get(format);
++      auto window = register_file_->Get<reg::RB_COPY_DEST_PITCH>();
++      uint64_t bytes = uint64_t(window.copy_dest_pitch) * window.copy_dest_height *
++                       (info ? info->bits_per_pixel : 32) / 8;
++      format_wanted = bytes <= uint64_t(REXCVAR_GET(readback_resolve_small_bytes));
++    }
++  }
++  if (readback_mode == ReadbackResolveMode::kDisabled || !format_wanted) {
+     uint32_t written_address, written_length;
+     return render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
+                                          written_address, written_length);

@@ -1,0 +1,146 @@
+diff --git a/include/rex/thread/mutex.h b/include/rex/thread/mutex.h
+index 6e5755a..5b99173 100644
+--- a/include/rex/thread/mutex.h
++++ b/include/rex/thread/mutex.h
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
+ #include <mutex>
+ 
+ namespace rex::thread {
+@@ -53,6 +54,15 @@ namespace rex::thread {
+ //   xe::global_critical_region global_critical_region_;
+ //   std::list<...> my_list_;
+ // };
++// AO2DC: the lock held while guest code has interrupts disabled (mtmsrd r13) and while a guest
++// interrupt callback runs. Separate from the global critical region (unless
++// ao2dc_separate_guest_interrupt_lock is off). Lock order: this one first, then the global
++// critical region.
++std::recursive_mutex& guest_interrupt_mutex();
++// How many times the current thread holds guest_interrupt_mutex through guest code (mfmsr reads
++// this). Kept here, not in each recompiled module, so all modules agree.
++int32_t& guest_interrupt_depth();
++
+ class global_critical_region {
+  public:
+   static std::recursive_mutex& mutex();
+diff --git a/resources/templates/codegen/pch_h.inja b/resources/templates/codegen/pch_h.inja
+index 68274d2..36c4f03 100644
+--- a/resources/templates/codegen/pch_h.inja
++++ b/resources/templates/codegen/pch_h.inja
+@@ -38,6 +38,7 @@
+ #include <rex/system/mmio_handler.h>
+ 
+ #include <atomic>
++#include <immintrin.h>
+ #include <cassert>
+ #include <csetjmp>
+ #include <cstdlib>
+@@ -310,26 +311,35 @@ inline void ppc_trap(PPCContext& ctx, u8* base, u16 trap_type) {
+ // Interrupt Locks
+ //=============================================================================
+ 
+-inline std::atomic<i32>& ppc_global_lock_count_() {
+-  static std::atomic<i32> count{0};
+-  return count;
++// AO2DC: "interrupts disabled" (mtmsrd r13) holds the global critical region. How deep the
++// current thread is in it - mfmsr reads this instead of taking the lock just to look, which made
++// every guest spinlock/atomic sequence take the process-wide mutex twice.
++inline i32& ppc_global_lock_depth_() { return rex::thread::guest_interrupt_depth(); }
++
++// Sections under the lock are a few instructions (an atomic update), so spin briefly before the
++// blocking lock: sleeping and waking threads on it serialized the game's job system (30-45 ms frames
++// during explosions at 60 FPS).
++inline void ppc_global_lock_enter_() {
++  auto& mutex = rex::thread::guest_interrupt_mutex();
++  for (int i = 0; i < 4096; ++i) {
++    if (mutex.try_lock()) {
++      ++ppc_global_lock_depth_();
++      return;
++    }
++    _mm_pause();
++  }
++  mutex.lock();
++  ++ppc_global_lock_depth_();
+ }
+ 
+-#define REX_CHECK_GLOBAL_LOCK()                                        \
+-  ([&]() -> u64 {                                                      \
+-    auto lock_ = rex::thread::global_critical_region::AcquireDirect(); \
+-    return ppc_global_lock_count_().load() ? 0 : 0x8000;               \
+-  }())
++#define REX_CHECK_GLOBAL_LOCK() (u64(ppc_global_lock_depth_() ? 0 : 0x8000))
+ 
+-#define REX_ENTER_GLOBAL_LOCK()                          \
+-  do {                                                   \
+-    rex::thread::global_critical_region::mutex().lock(); \
+-    ppc_global_lock_count_().fetch_add(1);               \
+-  } while (0)
++#define REX_ENTER_GLOBAL_LOCK() ppc_global_lock_enter_()
+ 
+-#define REX_LEAVE_GLOBAL_LOCK()                                                           \
+-  do {                                                                                    \
+-    auto old_count_ = ppc_global_lock_count_().fetch_sub(1);                              \
+-    assert(old_count_ >= 1 && "LeaveGlobalLock called without matching EnterGlobalLock"); \
+-    rex::thread::global_critical_region::mutex().unlock();                                \
++#define REX_LEAVE_GLOBAL_LOCK()                                 \
++  do {                                                          \
++    if (ppc_global_lock_depth_() > 0) {                         \
++      --ppc_global_lock_depth_();                               \
++      rex::thread::guest_interrupt_mutex().unlock();    \
++    }                                                           \
+   } while (0)
+diff --git a/src/core/mutex.cpp b/src/core/mutex.cpp
+index d639924..9e8d36a 100644
+--- a/src/core/mutex.cpp
++++ b/src/core/mutex.cpp
+@@ -9,8 +9,15 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/cvar.h>
+ #include <rex/thread/mutex.h>
+ 
++REXCVAR_DEFINE_BOOL(ao2dc_separate_guest_interrupt_lock, true, "Kernel",
++                    "AO2DC: guest 'interrupts disabled' sections (mtmsrd) use their own lock "
++                    "instead of the global critical region, so the game's job threads do not "
++                    "block the GPU thread's memory and texture bookkeeping")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
+ namespace rex::thread {
+ 
+ std::recursive_mutex& global_critical_region::mutex() {
+@@ -18,4 +25,16 @@ std::recursive_mutex& global_critical_region::mutex() {
+   return global_mutex;
+ }
+ 
++int32_t& guest_interrupt_depth() {
++  static thread_local int32_t depth = 0;
++  return depth;
++}
++
++std::recursive_mutex& guest_interrupt_mutex() {
++  static std::recursive_mutex& mutex = REXCVAR_GET(ao2dc_separate_guest_interrupt_lock)
++                                           ? *new std::recursive_mutex()
++                                           : global_critical_region::mutex();
++  return mutex;
++}
++
+ }  // namespace rex::thread
+diff --git a/src/system/function_dispatcher.cpp b/src/system/function_dispatcher.cpp
+index 13e8ae4..537c078 100644
+--- a/src/system/function_dispatcher.cpp
++++ b/src/system/function_dispatcher.cpp
+@@ -198,7 +198,9 @@ uint64_t FunctionDispatcher::ExecuteInterrupt(ThreadState* thread_state, uint32_
+   SCOPE_profile_cpu_f("cpu");
+   PROFILE_INTERRUPT_DISPATCHED();
+ 
+-  // Hold the global lock during interrupt dispatch.
++  // Hold the global lock during interrupt dispatch. AO2DC: also the guest interrupt lock (first,
++  // for the lock order), so the callback stays out of the guest's interrupts-disabled sections.
++  std::unique_lock<std::recursive_mutex> interrupt_lock(rex::thread::guest_interrupt_mutex());
+   auto global_lock = global_critical_region_.Acquire();
+ 
+   auto* ctx = thread_state->context();

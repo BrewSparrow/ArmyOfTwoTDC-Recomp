@@ -12,6 +12,8 @@ set "ROOT=%CD%"
 set "ASSETS=%ROOT%\assets"
 set "BUILD_DIR=%ROOT%\out\build\win-amd64-release"
 set "PRESET=win-amd64-release"
+rem Both renderers are built: D3D12 (the default) and Vulkan (optional, gpu_backend = "vulkan"),
+rem through REXGLUE_USE_VULKAN=ON in the win-amd64-release preset (CMakePresets.json).
 rem AMD FidelityFX (FSR upscaling, present_effect = fsr) is built in: CMake downloads the
 rem FidelityFX SDK from GitHub during configure. To build without it, run: set AO2DC_FSR=0
 set "CMAKE_FSR=-DREXGLUE_ENABLE_FIDELITYFX=ON"
@@ -214,10 +216,16 @@ if defined MISSING (
     echo ERROR: the build finished but these files are missing from %BUILD_DIR%:!MISSING!
     goto :fail
 )
+findstr /x /c:"REXGLUE_USE_VULKAN:BOOL=ON" "%BUILD_DIR%\CMakeCache.txt" >nul
+if errorlevel 1 (
+    echo ERROR: this build does not include the Vulkan renderer ^(REXGLUE_USE_VULKAN is not ON^).
+    goto :fail
+)
 echo.
 echo === Done ===
 echo Run: "%BUILD_DIR%\ArmyOfTwoTDC X360 Recomp.exe"
 echo The game reads its data from assets\; your dump was not changed.
+echo Renderer: D3D12 by default. For Vulkan set gpu_backend = "vulkan" in settings\hardware.toml.
 endlocal
 if not defined AO2DC_NO_PAUSE pause
 exit /b 0

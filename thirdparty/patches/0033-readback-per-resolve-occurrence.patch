@@ -1,0 +1,263 @@
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index a669f93..fcb21f9 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -443,6 +443,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+   void ShutdownOcclusionQueryResources();
+   bool BeginGuestOcclusionQuery(uint32_t sample_count_address);
+   bool EndGuestOcclusionQuery(uint32_t sample_count_address);
++  bool ResolvePendingOcclusionQueries(bool await);
+   bool AcquireOcclusionQueryIndex(uint32_t& host_index_out);
+   void DisableHostOcclusionQueries();
+   uint64_t NormalizeOcclusionSamples(uint64_t samples) const;
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index 683496d..e10f6bf 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -147,6 +147,9 @@ REXCVAR_DEFINE_BOOL(ao2dc_readback_min_max_tiles, true, "GPU",
+ REXCVAR_DEFINE_BOOL(ao2dc_readback_or_tile_flags, true, "GPU",
+                     "AO2DC: at resolution scale > 1, read back small k_8_8_8_8 resolves (the "
+                     "per-tile flags) as the per-channel max over each scaled block");
++REXCVAR_DEFINE_BOOL(ao2dc_readback_per_occurrence, true, "GPU",
++                    "AO2DC: delayed resolve readback keeps one copy per resolve of a frame, so "
++                    "split-screen views do not get each other's previous data");
+ REXCVAR_DEFINE_BOOL(ao2dc_readback_fill_shared_memory, true, "GPU",
+                     "AO2DC: at resolution scale > 1, also write read-back resolves (downscaled to "
+                     "1x) into GPU shared memory, so vertex fetches of them see the new data");
+@@ -3765,6 +3768,25 @@ bool D3D12CommandProcessor::IssueCopy() {
+   return ok;
+ }
+ 
++// AO2DC: split-screen resolves the same small buffers (the per-tile depth and flags) once per view
++// every frame, to the same memory. With delayed readback the copy handed back was the previous
++// resolve to that memory - the other view's - so each view's tiled lighting and particles used the
++// other camera's tiles (black 32-pixel blocks). Keyed by its occurrence within the frame, each
++// resolve gets the same resolve of the previous frame. Bits 61-63 are free (physical addresses).
++static uint64_t Ao2dcReadbackOccurrenceKey(uint64_t key, uint64_t frame) {
++  if (!REXCVAR_GET(ao2dc_readback_per_occurrence)) {
++    return key;
++  }
++  thread_local uint64_t counted_frame = 0;
++  thread_local std::unordered_map<uint64_t, uint32_t> counts;
++  if (counted_frame != frame) {
++    counts.clear();
++    counted_frame = frame;
++  }
++  const uint32_t occurrence = std::min<uint32_t>(counts[key]++, 7);
++  return key | (uint64_t(occurrence) << 61);
++}
++
+ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+   uint32_t written_address, written_length;
+   if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_, written_address,
+@@ -3790,7 +3812,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+   }
+ 
+   bool is_scaled = texture_cache_->IsDrawResolutionScaled();
+-  uint64_t resolve_key = MakeReadbackResolveKey(written_address, written_length);
++  uint64_t resolve_key = Ao2dcReadbackOccurrenceKey(
++      MakeReadbackResolveKey(written_address, written_length), frame_current_);
+   ReadbackBuffer& rb = readback_buffers_[resolve_key];
+   rb.last_used_frame = frame_current_;
+ 
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 8f760e6..2f34e4e 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -57,6 +57,8 @@ REXCVAR_DECLARE(bool, ao2dc_memexport_wait_newest_only);
+ REXCVAR_DECLARE(bool, ao2dc_readback_min_max_tiles);
+ REXCVAR_DECLARE(bool, ao2dc_readback_or_tile_flags);
+ REXCVAR_DECLARE(bool, ao2dc_readback_fill_shared_memory);
++REXCVAR_DECLARE(bool, ao2dc_readback_per_occurrence);
++REXCVAR_DECLARE(bool, ao2dc_async_occlusion_queries);
+ REXCVAR_DECLARE(std::string, readback_resolve_formats);
+ REXCVAR_DECLARE(int32_t, readback_resolve_small_bytes);
+ REXCVAR_DECLARE(bool, ao2dc_disable_ssao);
+@@ -661,6 +663,18 @@ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path
+   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
+ }
+ 
++namespace {
++// AO2DC: ended occlusion queries whose results are written to guest memory once their submission
++// has completed (as on D3D12). Command processor thread only.
++struct VkPendingOcclusionQuery {
++  uint64_t submission;
++  uint32_t host_index;
++  uint32_t sample_count_address;
++  uint64_t write_seq_at_end;
++};
++thread_local std::deque<VkPendingOcclusionQuery> vk_pending_occlusion_queries_;
++}  // namespace
++
+ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+                                                                 uint32_t packet, uint32_t count) {
+   if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_) {
+@@ -712,12 +726,15 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
+     if (!BeginGuestOcclusionQuery(sample_count_addr)) {
+       return write_fallback_result();
+     }
++    // AO2DC: the guest begins a query in one sample-count block and ends it in the next (0x20 on),
++    // so the begin block is zeroed and the end block gets the host count (as on D3D12).
++    std::memset(sample_counts, 0, sizeof(xenos::xe_gpu_depth_sample_counts));
+     return true;
+   }
+ 
+-  if (!active_occlusion_query_.valid ||
+-      active_occlusion_query_.sample_count_address != sample_count_addr) {
+-    DisableHostOcclusionQueries();
++  // AO2DC: an end closes whichever query is active (its block differs from the begin block);
++  // only an end with none active falls back, without turning host queries off.
++  if (!active_occlusion_query_.valid) {
+     return write_fallback_result();
+   }
+ 
+@@ -2293,6 +2310,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+   // AO2DC: results of memexporting draws are due by the swap - or, with deferred fence writes,
+   // by the fence that guards them, so the swap does not have to wait for the GPU.
+   ApplyMemexportReadbacks(!REXCVAR_GET(ao2dc_defer_fence_writes));
++  ResolvePendingOcclusionQueries(false);
+   DrainDeferredGuestWrites(false);
+ 
+   if (!graphics_system_)
+@@ -4382,11 +4400,15 @@ void VulkanCommandProcessor::ApplyMemexportReadbacks(bool await) {
+   }
+ }
+ 
+-void VulkanCommandProcessor::FlushGuestMemoryWrites() { ApplyMemexportReadbacks(true); }
++void VulkanCommandProcessor::FlushGuestMemoryWrites() {
++  ApplyMemexportReadbacks(true);
++  ResolvePendingOcclusionQueries(true);
++}
+ 
+ bool VulkanCommandProcessor::PollGuestMemoryWrites() {
+   ApplyMemexportReadbacks(false);
+-  return vk_memexport_pending_.empty();
++  const bool queries_done = ResolvePendingOcclusionQueries(false);
++  return vk_memexport_pending_.empty() && queries_done;
+ }
+ 
+ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_size) {
+@@ -4687,6 +4709,25 @@ bool VulkanCommandProcessor::IssueCopy() {
+   return IssueCopy_ReadbackResolvePath();
+ }
+ 
++// AO2DC: split-screen resolves the same small buffers (the per-tile depth and flags) once per view
++// every frame, to the same memory. With delayed readback the copy handed back was the previous
++// resolve to that memory - the other view's - so each view's tiled lighting and particles used the
++// other camera's tiles (black 32-pixel blocks). Keyed by its occurrence within the frame, each
++// resolve gets the same resolve of the previous frame. Bits 61-63 are free (physical addresses).
++static uint64_t Ao2dcReadbackOccurrenceKey(uint64_t key, uint64_t frame) {
++  if (!REXCVAR_GET(ao2dc_readback_per_occurrence)) {
++    return key;
++  }
++  thread_local uint64_t counted_frame = 0;
++  thread_local std::unordered_map<uint64_t, uint32_t> counts;
++  if (counted_frame != frame) {
++    counts.clear();
++    counted_frame = frame;
++  }
++  const uint32_t occurrence = std::min<uint32_t>(counts[key]++, 7);
++  return key | (uint64_t(occurrence) << 61);
++}
++
+ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+@@ -4762,7 +4803,8 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+   };
+ 
+   bool is_scaled = texture_cache_->IsDrawResolutionScaled();
+-  uint64_t resolve_key = MakeReadbackResolveKey(written_address, written_length);
++  uint64_t resolve_key = Ao2dcReadbackOccurrenceKey(
++      MakeReadbackResolveKey(written_address, written_length), frame_current_);
+   ReadbackBuffer& readback = readback_buffers_[resolve_key];
+   readback.last_used_frame = frame_current_;
+   uint32_t write_index = readback.current_index;
+@@ -5144,10 +5186,73 @@ bool VulkanCommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out
+     occlusion_query_cursor_ = 0;
+   }
+   host_index_out = occlusion_query_cursor_++;
++  // The readback slot must not be overwritten before its pending result has been read.
++  for (const VkPendingOcclusionQuery& query : vk_pending_occlusion_queries_) {
++    if (query.host_index == host_index_out) {
++      ResolvePendingOcclusionQueries(true);
++      break;
++    }
++  }
+   return true;
+ }
+ 
++bool VulkanCommandProcessor::ResolvePendingOcclusionQueries(bool await) {
++  if (vk_pending_occlusion_queries_.empty()) {
++    return true;
++  }
++  CheckSubmissionFenceAndDeviceLoss(await ? vk_pending_occlusion_queries_.back().submission : 0);
++  if (vk_pending_occlusion_queries_.front().submission > submission_completed_) {
++    return false;
++  }
++  const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
++  if (!(vulkan_device->memory_types().host_coherent &
++        (uint32_t(1) << occlusion_query_readback_memory_type_))) {
++    VkMappedMemoryRange memory_range = {};
++    memory_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++    memory_range.memory = occlusion_query_readback_memory_;
++    memory_range.size = VK_WHOLE_SIZE;
++    vulkan_device->functions().vkInvalidateMappedMemoryRanges(vulkan_device->device(), 1,
++                                                              &memory_range);
++  }
++  while (!vk_pending_occlusion_queries_.empty() &&
++         vk_pending_occlusion_queries_.front().submission <= submission_completed_) {
++    const VkPendingOcclusionQuery query = vk_pending_occlusion_queries_.front();
++    vk_pending_occlusion_queries_.pop_front();
++    if (!occlusion_query_readback_mapping_) {
++      continue;
++    }
++    const uint64_t samples = NormalizeOcclusionSamples(
++        reinterpret_cast<const uint64_t*>(occlusion_query_readback_mapping_)[query.host_index]);
++    const uint32_t clamped = samples > uint64_t(UINT32_MAX) ? UINT32_MAX : uint32_t(samples);
++    xenos::xe_gpu_depth_sample_counts result = {};
++    result.Total_A = clamped;
++    result.ZPass_A = clamped;
++    const auto* dwords = reinterpret_cast<const uint32_t*>(&result);
++    // In command order: in front of the queued writes made after the query ended (see D3D12).
++    auto position = std::find_if(
++        deferred_guest_writes_.begin(), deferred_guest_writes_.end(),
++        [&](const DeferredGuestWrite& write) { return write.seq > query.write_seq_at_end; });
++    for (uint32_t i = 0; i < sizeof(result) / sizeof(uint32_t); ++i) {
++      const uint32_t address = query.sample_count_address + i * sizeof(uint32_t);
++      if (position != deferred_guest_writes_.begin()) {
++        position = deferred_guest_writes_.insert(
++                       position, {address, dwords[i], query.write_seq_at_end}) +
++                   1;
++      } else {
++        memory::store(memory_->TranslatePhysical(address), dwords[i]);
++      }
++    }
++  }
++  return vk_pending_occlusion_queries_.empty();
++}
++
+ void VulkanCommandProcessor::DisableHostOcclusionQueries() {
++  ResolvePendingOcclusionQueries(true);
++  if (occlusion_query_resources_available_) {
++    REXGPU_WARN("AO2DC occlusion: Vulkan host queries now OFF (active {} at {:08X}); sun flares "
++                "use the fake sample count from here on",
++                active_occlusion_query_.valid, active_occlusion_query_.sample_count_address);
++  }
+   if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
+     if (BeginSubmission(true)) {
+       deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
+@@ -5214,6 +5319,13 @@ bool VulkanCommandProcessor::EndGuestOcclusionQuery(uint32_t sample_count_addres
+                                            sizeof(uint64_t) * host_index, sizeof(uint64_t),
+                                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+ 
++  if (REXCVAR_GET(ao2dc_async_occlusion_queries)) {
++    // The guest's end marker stays until the result is written once the submission completes.
++    vk_pending_occlusion_queries_.push_back(
++        {GetCurrentSubmission(), host_index, sample_count_address, deferred_guest_write_seq_});
++    return true;
++  }
++
+   if (!EndSubmission(false)) {
+     return false;
+   }

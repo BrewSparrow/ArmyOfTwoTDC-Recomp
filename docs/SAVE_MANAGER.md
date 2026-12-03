@@ -62,6 +62,30 @@ partial backup) and releases the gate before the runtime goes away.
   now, and warns about a backup profile that is not present in this installation. Nothing is
   remapped to another profile.
 
+## Split-screen: Player 2's own profile
+
+Player 1 always plays as the default profile `User` (folder `user\B13EBABEBABEBABE`), as before.
+Player 2 plays as a guest (progress not saved) until a profile is signed in for them in the
+`PLAYER 2 (SPLIT-SCREEN)` section of this screen:
+
+1. Type a name (1-15 letters) and press **Create Profile**. The profile gets its own offline id
+   (`E0000A02D...`) and is listed in `user\profiles.toml`; its saves go to `user\<id>\`.
+2. Choose it and press **Sign In as Player 2** before Player 2 joins. The game is told that user 2
+   signed in; it reads and writes that profile's saves only.
+3. To switch, let Player 2 leave the game, press **Sign Out Player 2**, then sign in the other
+   profile. A direct swap is refused, so the game always sees Player 2 sign out first.
+
+The first controller to press START (at the title screen) is Player 1 and the other one Player 2,
+whatever order Windows lists them in (`start_claims_player_one = false` turns this off; SDK patch
+0032). The same profile cannot be Player 1 and Player 2, or Player 2 twice. Player 2 is not remembered
+between launches. Achievements stay with Player 1. Which save a call reads or writes is decided by
+the profile signed in when the game makes that call, not by a controller.
+
+**Profile** in the saved-progress section limits **Back Up** and **Restore** to one profile. A
+restore limited to a profile replaces only that profile's files (its recovery backup holds only
+that profile); the other profiles are not touched. Queued items keep the profile they were made
+for. **All profiles** behaves as before. Import still copies every profile of the older release.
+
 ## Input
 
 While the screen is open, keyboard, mouse and pad belong to it, not the game (SDK patch 0015 gives
