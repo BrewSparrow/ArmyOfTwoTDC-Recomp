@@ -50,3 +50,7 @@ audio_maxqframes = 16
 
 # Frame rate: 0 (the original 30 FPS, default) or 60 (experimental; also in the F4 menu, Display tab).
 ao2dc_frame_rate = 0
+
+# Sign player 2 (the second controller, user index 1) in as a profile of its own, with its own saved
+# games and unlocks under user\<xuid>\, instead of a guest whose progress is lost. Restart after changing.
+ao2dc_player2_profile = false
