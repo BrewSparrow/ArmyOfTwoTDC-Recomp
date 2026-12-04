@@ -104,6 +104,14 @@ On top of the plain recompilation:
   cut for a large gain. CPU: with the game limited to 8 logical processors it ran 30 FPS smoothly (a Steam Deck has 8)
   and 60 FPS at about 59; with 4 it holds about 30 FPS with frame-time spikes; with 2 it runs at about 7 FPS, even in the
   menus. The CPU tests ran on a fast desktop core, so a real handheld may do worse.
+- **Player 2 profile (optional)** - off by default. With `ao2dc_player2_profile = true` in `settings/hardware.toml`
+  (restart needed), the second controller is signed in as a profile of its own ("Player 2", XUID
+  `B13EBABEBABEBABF`) instead of playing as a guest, so what player 2 buys and unlocks is saved in
+  `user\B13EBABEBABEBABF\454109AB\` and is there at the next start. Every call that takes a user index
+  (sign-in state, XUID, name, profile settings, saved-game enumeration and create/delete) now uses the profile of
+  that index; calls with no user (index `0xFE`/`0xFF`) keep using player 1's. The Save Manager (`F6`) already
+  backs up every profile folder. The log has a line "Player 2 profile signed in" and, for the first 40 calls of each
+  kind, "AO2DC user trace" lines for every user-index call about a user other than player 1. SDK patch 0020.
 - **Save Manager** (`F6`) - a full-window screen, separate from `F4`: back up saved progress, restore
   a backup (confirmed, applied at the next start before any save is opened, with a recovery backup
   first) and import the saves of an older release. Backups live in
